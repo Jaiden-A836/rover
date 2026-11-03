@@ -1,0 +1,383 @@
+//! Background browser session.
+//!
+//! Commands are queued so the terminal loop never waits on a page load.
+
+use crate::browser::capabilities::Capabilities;
+use crate::browser::factory;
+use crate::browser::types::{BrowserRecord, LaunchRequest, PageState};
+use crate::content::PageContent;
+use crate::downloads::DownloadUpdate;
+use crate::error::RoverError;
+use crate::interaction::Interaction;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+/// Work for the browser task.
+#[derive(Debug)]
+pub enum EngineCommand {
+    /// Replace the current browser.
+    Launch {
+        /// Browser to start.
+        browser: BrowserRecord,
+        /// Launch configuration.
+        request: LaunchRequest,
+    },
+    /// Open a tab and optionally navigate.
+    NewTab {
+        /// URL, when the tab should leave `about:blank`.
+        url: Option<String>,
+    },
+    /// Close a Rover tab.
+    CloseTab {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Activate a tab.
+    Activate {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Navigate a tab.
+    Navigate {
+        /// Rover tab id.
+        tab: String,
+        /// Destination URL.
+        url: String,
+    },
+    /// Go back.
+    Back {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Go forward.
+    Forward {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Reload.
+    Reload {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Stop loading.
+    Stop {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Interact with the page.
+    Interact {
+        /// Rover tab id.
+        tab: String,
+        /// Action.
+        action: Interaction,
+    },
+    /// Scroll the browser window and refresh the extraction.
+    Scroll {
+        /// Rover tab id.
+        tab: String,
+        /// Pixel delta.
+        delta_y: i32,
+    },
+    /// Capture a screenshot.
+    Screenshot {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// Update the download directory.
+    SetDownloadDir {
+        /// Directory.
+        path: PathBuf,
+    },
+    /// Clear cookies if the adapter supports it.
+    ClearCookies,
+    /// Check that the process is still alive.
+    Health,
+    /// Shut the browser down.
+    Shutdown,
+}
+
+/// Result delivered back to the interface.
+#[derive(Debug)]
+pub enum EngineEvent {
+    /// The browser is ready.
+    Ready {
+        /// Adapter capabilities.
+        capabilities: Capabilities,
+        /// Display name.
+        browser_name: String,
+        /// Version reported by the browser.
+        version: String,
+    },
+    /// A command failed.
+    Failed {
+        /// User-facing message.
+        message: String,
+    },
+    /// A tab was created.
+    TabOpened {
+        /// Rover tab id.
+        tab: String,
+        /// URL.
+        url: String,
+        /// Title.
+        title: String,
+    },
+    /// A tab was closed in the browser.
+    TabClosed {
+        /// Rover tab id.
+        tab: String,
+    },
+    /// A page was read.
+    Page {
+        /// Rover tab id.
+        tab: String,
+        /// Navigation state.
+        state: PageState,
+        /// Extracted content.
+        content: PageContent,
+    },
+    /// A screenshot PNG.
+    Screenshot {
+        /// Rover tab id.
+        tab: String,
+        /// PNG bytes.
+        png: Vec<u8>,
+    },
+    /// Download progress.
+    Download {
+        /// Update.
+        update: DownloadUpdate,
+    },
+    /// Cookies were cleared.
+    CookiesCleared,
+    /// The browser process or socket is gone.
+    Disconnected,
+    /// The task is stopping.
+    Stopped,
+}
+
+/// Handle used by the interface.
+pub struct EngineHandle {
+    tx: mpsc::UnboundedSender<EngineCommand>,
+    rx: mpsc::UnboundedReceiver<EngineEvent>,
+    task: JoinHandle<()>,
+}
+
+impl EngineHandle {
+    /// Start the browser task.
+    pub fn spawn() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(cmd_rx, evt_tx));
+        Self {
+            tx: cmd_tx,
+            rx: evt_rx,
+            task,
+        }
+    }
+
+    /// Queue a command. A closed browser task drops the command.
+    pub fn send(&self, command: EngineCommand) {
+        let _ = self.tx.send(command);
+    }
+
+    /// Next event.
+    pub async fn recv(&mut self) -> Option<EngineEvent> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(EngineCommand::Shutdown);
+        self.task.abort();
+    }
+}
+
+async fn run(
+    mut commands: mpsc::UnboundedReceiver<EngineCommand>,
+    events: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let mut adapter: Option<Box<dyn crate::browser::adapter::BrowserAdapter>> = None;
+    let mut tabs: HashMap<String, String> = HashMap::new();
+    while let Some(command) = commands.recv().await {
+        match command {
+            EngineCommand::Shutdown => {
+                if let Some(mut adapter) = adapter.take() {
+                    let _ = adapter.disconnect().await;
+                }
+                let _ = events.send(EngineEvent::Stopped);
+                break;
+            }
+            EngineCommand::Launch { browser, request } => {
+                if let Some(mut old) = adapter.take() {
+                    let _ = old.disconnect().await;
+                }
+                tabs.clear();
+                match factory::launch(&browser, request).await {
+                    Ok(launched) => {
+                        let capabilities = launched.adapter.capabilities().clone();
+                        adapter = Some(launched.adapter);
+                        let _ = events.send(EngineEvent::Ready {
+                            capabilities,
+                            browser_name: browser.name,
+                            version: launched.info.version,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = events.send(EngineEvent::Failed {
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            EngineCommand::Health => {
+                let alive = match adapter.as_mut() {
+                    Some(adapter) => adapter.is_running().await,
+                    None => false,
+                };
+                if adapter.is_some() && !alive {
+                    adapter = None;
+                    tabs.clear();
+                    let _ = events.send(EngineEvent::Disconnected);
+                }
+            }
+            other => {
+                let Some(adapter) = adapter.as_mut() else {
+                    let _ = events.send(EngineEvent::Failed {
+                        message: "No browser is connected.".into(),
+                    });
+                    continue;
+                };
+                if let Err(err) = dispatch(adapter.as_mut(), &mut tabs, other, &events).await {
+                    if err.is_disconnected() {
+                        let _ = events.send(EngineEvent::Disconnected);
+                    } else {
+                        let _ = events.send(EngineEvent::Failed {
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                if let Ok(updates) = adapter.poll_downloads().await {
+                    for update in updates {
+                        let _ = events.send(EngineEvent::Download { update });
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch(
+    adapter: &mut dyn crate::browser::adapter::BrowserAdapter,
+    tabs: &mut HashMap<String, String>,
+    command: EngineCommand,
+    events: &mpsc::UnboundedSender<EngineEvent>,
+) -> Result<(), RoverError> {
+    match command {
+        EngineCommand::NewTab { url } => {
+            let info = adapter.create_tab(url.as_deref()).await?;
+            let tab = Uuid::new_v4().to_string();
+            tabs.insert(tab.clone(), info.target_id.clone());
+            let _ = events.send(EngineEvent::TabOpened {
+                tab: tab.clone(),
+                url: info.url.clone(),
+                title: info.title.clone(),
+            });
+            if url.is_some() {
+                publish_page(adapter, &info.target_id, &tab, events).await?;
+            }
+        }
+        EngineCommand::CloseTab { tab } => {
+            if let Some(target) = tabs.remove(&tab) {
+                adapter.close_tab(&target).await?;
+            }
+            let _ = events.send(EngineEvent::TabClosed { tab });
+        }
+        EngineCommand::Activate { tab } => {
+            if let Some(target) = tabs.get(&tab) {
+                adapter.activate_tab(target).await?;
+            }
+        }
+        EngineCommand::Navigate { tab, url } => {
+            let target = target_of(tabs, &tab)?;
+            adapter.open_url(&target, &url).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Back { tab } => {
+            let target = target_of(tabs, &tab)?;
+            adapter.back(&target).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Forward { tab } => {
+            let target = target_of(tabs, &tab)?;
+            adapter.forward(&target).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Reload { tab } => {
+            let target = target_of(tabs, &tab)?;
+            adapter.reload(&target).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Stop { tab } => {
+            if let Some(target) = tabs.get(&tab) {
+                adapter.stop(target).await?;
+            }
+        }
+        EngineCommand::Interact { tab, action } => {
+            let target = target_of(tabs, &tab)?;
+            adapter.interact(&target, &action).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Scroll { tab, delta_y } => {
+            let target = target_of(tabs, &tab)?;
+            adapter.scroll(&target, delta_y).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Screenshot { tab } => {
+            let target = target_of(tabs, &tab)?;
+            let png = adapter.screenshot(&target).await?;
+            let _ = events.send(EngineEvent::Screenshot { tab, png });
+        }
+        EngineCommand::SetDownloadDir { path } => {
+            if adapter.capabilities().downloads {
+                adapter.set_download_dir(&path).await?;
+            }
+        }
+        EngineCommand::ClearCookies => {
+            if adapter.capabilities().cookies {
+                adapter.clear_cookies().await?;
+                let _ = events.send(EngineEvent::CookiesCleared);
+            } else {
+                return Err(RoverError::Unsupported("clear cookies"));
+            }
+        }
+        EngineCommand::Launch { .. } | EngineCommand::Health | EngineCommand::Shutdown => {}
+    }
+    Ok(())
+}
+
+async fn publish_page(
+    adapter: &mut dyn crate::browser::adapter::BrowserAdapter,
+    target: &str,
+    tab: &str,
+    events: &mpsc::UnboundedSender<EngineEvent>,
+) -> Result<(), RoverError> {
+    let state = adapter.page_state(target).await?;
+    let content = adapter.page_content(target).await?;
+    let _ = events.send(EngineEvent::Page {
+        tab: tab.to_string(),
+        state,
+        content,
+    });
+    Ok(())
+}
+
+fn target_of(tabs: &HashMap<String, String>, tab: &str) -> Result<String, RoverError> {
+    tabs.get(tab)
+        .cloned()
+        .ok_or_else(|| RoverError::Connection("that tab is not attached to the browser".into()))
+}

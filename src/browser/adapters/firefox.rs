@@ -1,0 +1,330 @@
+//! Firefox adapter using the browser's built-in WebDriver BiDi agent.
+//!
+//! No separate driver is installed or downloaded. If the installed Firefox
+//! cannot start a BiDi session, launch fails with the browser's error.
+
+use crate::browser::adapter::BrowserAdapter;
+use crate::browser::capabilities::Capabilities;
+use crate::browser::process::{ManagedProcess, firefox_args, free_loopback_port, wait_for_port};
+use crate::browser::profile::remove_private_profile;
+use crate::browser::protocols::bidi;
+use crate::browser::protocols::ws::WsClient;
+use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
+use crate::content::PageContent;
+use crate::content::extract::{extraction_script, parse_extraction};
+use crate::downloads::DownloadUpdate;
+use crate::error::RoverError;
+use crate::interaction::{
+    Interaction, activation_script, scroll_script, set_value_script, state_script, submit_script,
+};
+use crate::security::LOOPBACK;
+use crate::security::validate_profile_dir;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// BiDi session for one Firefox process.
+pub struct FirefoxAdapter {
+    record: BrowserRecord,
+    capabilities: Capabilities,
+    process: Option<ManagedProcess>,
+    profile_dir: PathBuf,
+    private_profile: bool,
+    client: Option<WsClient>,
+    contexts: HashSet<String>,
+    /// Entries Rover has asked this tab to visit, used because this BiDi subset
+    /// does not report the session history index.
+    history: HashMap<String, Vec<String>>,
+}
+
+impl FirefoxAdapter {
+    /// Create an adapter that has not launched Firefox yet.
+    pub fn new(record: BrowserRecord) -> Self {
+        Self {
+            record,
+            capabilities: Capabilities::firefox(),
+            process: None,
+            profile_dir: PathBuf::new(),
+            private_profile: false,
+            client: None,
+            contexts: HashSet::new(),
+            history: HashMap::new(),
+        }
+    }
+
+    fn client(&self) -> Result<&WsClient, RoverError> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| RoverError::Connection("Firefox is not connected".into()))
+    }
+
+    fn require_context(&self, target: &str) -> Result<(), RoverError> {
+        if self.contexts.contains(target) {
+            Ok(())
+        } else {
+            Err(RoverError::Connection(
+                "that Firefox tab is no longer open".into(),
+            ))
+        }
+    }
+
+    async fn read_state(&self, target: &str) -> Result<PageState, RoverError> {
+        self.require_context(target)?;
+        let text = bidi::evaluate(self.client()?, target, state_script()).await?;
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let ready = value.get("ready").and_then(Value::as_str).unwrap_or("");
+        let stack = self.history.get(target).map(Vec::len).unwrap_or(0);
+        Ok(PageState {
+            url: value
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            title: value
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            loading: ready != "complete" && ready != "interactive",
+            can_go_back: stack > 1,
+            can_go_forward: false,
+            error: None,
+        })
+    }
+
+    fn remember(&mut self, target: &str, url: &str) {
+        let stack = self.history.entry(target.to_string()).or_default();
+        if stack.last().is_some_and(|current| current == url) {
+            return;
+        }
+        stack.push(url.to_string());
+    }
+}
+
+#[async_trait]
+impl BrowserAdapter for FirefoxAdapter {
+    fn identity(&self) -> &BrowserRecord {
+        &self.record
+    }
+
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    async fn launch(&mut self, request: LaunchRequest) -> Result<ConnectionInfo, RoverError> {
+        let _ = self.disconnect().await;
+        validate_profile_dir(&request.profile_dir)?;
+        fs::create_dir_all(&request.profile_dir)?;
+        fs::create_dir_all(&request.download_dir)?;
+        write_prefs(&request.profile_dir)?;
+        let port = free_loopback_port()?;
+        let (args, rejected) = firefox_args(
+            port,
+            &request.profile_dir,
+            request.headless,
+            &request.extra_args,
+        );
+        if !rejected.is_empty() {
+            tracing::warn!(
+                count = rejected.len(),
+                "dropped browser arguments that would weaken security"
+            );
+        }
+        let mut process = ManagedProcess::spawn(&self.record.executable, &args)?;
+        wait_for_port(port, &mut process).await?;
+        let socket = format!("ws://{LOOPBACK}:{port}/session");
+        let client = WsClient::connect(&socket).await?;
+        let (client, version) = bidi::start_session(client).await?;
+        self.process = Some(process);
+        self.profile_dir = request.profile_dir;
+        self.private_profile = request.private_session;
+        self.client = Some(client);
+        Ok(ConnectionInfo { port, version })
+    }
+
+    async fn disconnect(&mut self) -> Result<(), RoverError> {
+        self.client = None;
+        self.contexts.clear();
+        self.history.clear();
+        let private = self.private_profile;
+        let profile = self.profile_dir.clone();
+        self.process = None;
+        self.private_profile = false;
+        if private {
+            let _ = remove_private_profile(&profile);
+        }
+        Ok(())
+    }
+
+    async fn create_tab(&mut self, url: Option<&str>) -> Result<TabInfo, RoverError> {
+        let context = if self.contexts.is_empty() {
+            bidi::ensure_context(self.client()?).await?
+        } else {
+            bidi::create_tab(self.client()?, None).await?
+        };
+        self.contexts.insert(context.clone());
+        if let Some(url) = url {
+            bidi::navigate(self.client()?, &context, url).await?;
+            self.remember(&context, url);
+        }
+        let state = self
+            .read_state(&context)
+            .await
+            .unwrap_or_else(|_| PageState {
+                url: url.unwrap_or("about:blank").to_string(),
+                ..PageState::blank()
+            });
+        Ok(TabInfo {
+            target_id: context,
+            url: state.url,
+            title: state.title,
+        })
+    }
+
+    async fn close_tab(&mut self, target: &str) -> Result<(), RoverError> {
+        if self.contexts.contains(target) {
+            let _ = bidi::close(self.client()?, target).await;
+            self.contexts.remove(target);
+        }
+        Ok(())
+    }
+
+    async fn activate_tab(&mut self, target: &str) -> Result<(), RoverError> {
+        self.require_context(target)?;
+        let _ = self
+            .client()?
+            .call(
+                "browsingContext.activate",
+                serde_json::json!({ "context": target }),
+                Duration::from_secs(5),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn open_url(&mut self, target: &str, url: &str) -> Result<PageState, RoverError> {
+        self.require_context(target)?;
+        bidi::navigate(self.client()?, target, url).await?;
+        self.remember(target, url);
+        self.read_state(target).await
+    }
+
+    async fn back(&mut self, target: &str) -> Result<PageState, RoverError> {
+        self.require_context(target)?;
+        let depth = self.history.get(target).map(Vec::len).unwrap_or(0);
+        if depth <= 1 {
+            return Err(RoverError::Navigation(
+                "there is no previous page in this Firefox tab".into(),
+            ));
+        }
+        if let Some(stack) = self.history.get_mut(target) {
+            stack.pop();
+        }
+        bidi::traverse(self.client()?, target, -1).await?;
+        self.read_state(target).await
+    }
+
+    async fn forward(&mut self, target: &str) -> Result<PageState, RoverError> {
+        self.require_context(target)?;
+        Err(RoverError::Unsupported(
+            "move forward. This Firefox adapter does not keep a forward history stack",
+        ))
+    }
+
+    async fn reload(&mut self, target: &str) -> Result<PageState, RoverError> {
+        self.require_context(target)?;
+        bidi::reload(self.client()?, target).await?;
+        self.read_state(target).await
+    }
+
+    async fn stop(&mut self, target: &str) -> Result<(), RoverError> {
+        self.require_context(target)?;
+        let _ = bidi::evaluate(self.client()?, target, crate::interaction::stop_script()).await?;
+        Ok(())
+    }
+
+    async fn page_state(&mut self, target: &str) -> Result<PageState, RoverError> {
+        self.read_state(target).await
+    }
+
+    async fn page_content(&mut self, target: &str) -> Result<PageContent, RoverError> {
+        self.require_context(target)?;
+        let text = bidi::evaluate(self.client()?, target, extraction_script()).await?;
+        parse_extraction(&text)
+    }
+
+    async fn interact(
+        &mut self,
+        target: &str,
+        action: &Interaction,
+    ) -> Result<PageState, RoverError> {
+        self.require_context(target)?;
+        let script = match action {
+            Interaction::Activate { element_id } => activation_script(element_id)?,
+            Interaction::SetValue { element_id, value } => set_value_script(element_id, value)?,
+            Interaction::Submit { element_id } => submit_script(element_id)?,
+        };
+        let _ = bidi::evaluate(self.client()?, target, &script).await?;
+        self.read_state(target).await
+    }
+
+    async fn scroll(&mut self, target: &str, delta_y: i32) -> Result<(), RoverError> {
+        self.require_context(target)?;
+        let _ = bidi::evaluate(self.client()?, target, &scroll_script(delta_y)).await?;
+        Ok(())
+    }
+
+    async fn screenshot(&mut self, target: &str) -> Result<Vec<u8>, RoverError> {
+        self.require_context(target)?;
+        bidi::screenshot(self.client()?, target).await
+    }
+
+    async fn set_download_dir(&mut self, _path: &Path) -> Result<(), RoverError> {
+        Err(RoverError::Unsupported("manage downloads"))
+    }
+
+    async fn poll_downloads(&mut self) -> Result<Vec<DownloadUpdate>, RoverError> {
+        Ok(Vec::new())
+    }
+
+    async fn clear_cookies(&mut self) -> Result<(), RoverError> {
+        Err(RoverError::Unsupported("clear cookies"))
+    }
+
+    async fn is_running(&mut self) -> bool {
+        match self.process.as_mut() {
+            Some(process) => matches!(process.try_wait(), Ok(false)),
+            None => false,
+        }
+    }
+}
+
+impl Drop for FirefoxAdapter {
+    fn drop(&mut self) {
+        if self.private_profile {
+            let _ = remove_private_profile(&self.profile_dir);
+        }
+    }
+}
+
+fn write_prefs(profile: &Path) -> Result<(), RoverError> {
+    let path = profile.join("prefs.js");
+    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    const PREFS: &[(&str, &str)] = &[
+        ("remote.active-protocols", "2"),
+        ("browser.shell.checkDefaultBrowser", "false"),
+        ("datareporting.policy.dataSubmissionEnabled", "false"),
+        ("toolkit.telemetry.reportingpolicy.firstRun", "false"),
+        ("app.update.auto", "false"),
+    ];
+    for (key, value) in PREFS {
+        if !existing.contains(key) {
+            existing.push_str(&format!("user_pref(\"{key}\", {value});\n"));
+        }
+    }
+    fs::write(path, existing)?;
+    Ok(())
+}

@@ -1,0 +1,40 @@
+[package]
+name = "rover"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lightweight terminal browser that drives a browser you already trust"
+readme = "README.md"
+authors = ["Jaiden Allen"]
+rust-version = "1.85"
+categories = ["command-line-utilities"]
+keywords = ["browser", "tui", "cdp"]
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[dependencies]
+arboard = "3.7.0"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6.7", features = ["derive"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+directories = "6.0.0"
+futures-util = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+ratatui = "0.30.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = "0.30.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+url = "2.5.8"
+urlencoding = "2.1.3"
+uuid = { version = "1.29.0", features = ["v4", "serde"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

@@ -19,6 +19,8 @@ use ratatui::widgets::{Block, Paragraph};
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let theme = Theme::resolve(app.settings.interface.theme, &app.caps);
     let area = frame.area();
+    app.term_cols = area.width;
+    app.term_rows = area.height;
     app.hits = HitMap::default();
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg).fg(theme.text)),
@@ -672,7 +674,7 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             if matches!(app.presentation, Presentation::Screenshot) && !local {
                 draw_screenshot(frame, app, main, theme);
             } else if matches!(app.presentation, Presentation::Native) && !local {
-                draw_native(frame, main, theme);
+                draw_native(frame, app, main, theme);
             } else {
                 draw_page(frame, app, main, theme);
             }
@@ -867,14 +869,17 @@ fn draw_screenshot(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) 
     );
 }
 
-fn draw_native(frame: &mut Frame, area: Rect, theme: &Theme) {
+fn draw_native(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     fill(frame, area, theme.bg);
-    frame.render_widget(
-        Paragraph::new(
-            "The website is rendered in Rover's window.\nThis terminal still controls the address bar, tabs, and bookmarks.",
-        ),
-        area,
-    );
+    if app.dock_placed {
+        return;
+    }
+    let message = if app.dock_detail.is_empty() {
+        "The page is placed in this browsing area."
+    } else {
+        app.dock_detail.as_str()
+    };
+    frame.render_widget(Paragraph::new(message).alignment(Alignment::Center), area);
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
@@ -1013,7 +1018,7 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             }
         }
         Presentation::Screenshot => "Picture".to_string(),
-        Presentation::Native => "Window".to_string(),
+        Presentation::Native => "Embedded".to_string(),
     };
     let state_label = format!(" {state}  ");
     let mode_label = format!("{presentation} ");

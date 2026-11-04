@@ -3,7 +3,10 @@
 //! This module runs on the main thread. The terminal sends [`SurfaceCommand`]
 //! values through the tao proxy and receives [`SurfaceEvent`] values back.
 
-use super::{EngineInfo, NavHistory, NavMove, SurfaceCommand, SurfaceEvent, platform_engine};
+use super::dock::{self, DockTarget};
+use super::{
+    EngineInfo, NavHistory, NavMove, Shortcut, SurfaceCommand, SurfaceEvent, platform_engine,
+};
 use crate::app::Startup;
 use crate::error::RoverError;
 use std::collections::HashMap;
@@ -34,6 +37,10 @@ struct Host {
     engine: EngineInfo,
     proxy: EventLoopProxy<SurfaceCommand>,
     events: std::sync::mpsc::Sender<SurfaceEvent>,
+    dock: Option<DockTarget>,
+    page_shown: bool,
+    placed: Option<bool>,
+    frame: Option<dock::Span>,
 }
 
 /// Start the terminal on a worker thread and own the webview window on this thread.
@@ -42,14 +49,10 @@ pub fn launch(startup: Startup) -> Result<(), RoverError> {
     let dir = super::prepare(startup.data_dir.as_deref())?;
     let _ = std::fs::create_dir_all(dir.join("webview"));
     let mut builder = EventLoopBuilder::<SurfaceCommand>::with_user_event();
-    let event_loop = builder.build();
-    let window = WindowBuilder::new()
-        .with_title("Rover")
-        .with_inner_size(LogicalSize::new(1100.0, 800.0))
-        .with_focused(false)
-        .with_visible(false)
-        .build(&event_loop)
-        .map_err(|err| RoverError::Launch(err.to_string()))?;
+    let mut event_loop = builder.build();
+    prepare_loop(&mut event_loop);
+    let window = page_window(&event_loop)?;
+    prepare_page_window(&window);
     let proxy = event_loop.create_proxy();
     let (tx, rx) = std::sync::mpsc::channel();
     let ui_proxy = proxy.clone();
@@ -86,13 +89,29 @@ pub fn launch(startup: Startup) -> Result<(), RoverError> {
         engine: platform_engine(),
         proxy,
         events: tx,
+        dock: None,
+        page_shown: false,
+        placed: None,
+        frame: None,
     };
+    let shortcuts = host.events.clone();
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        *control_flow = if host.dock.as_ref().is_some_and(|dock| dock.show) {
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120))
+        } else {
+            ControlFlow::Wait
+        };
         pump_gtk();
+        if matches!(
+            event,
+            Event::NewEvents(StartCause::ResumeTimeReached { .. } | StartCause::Init)
+        ) {
+            host.follow();
+        }
         match event {
             Event::NewEvents(StartCause::Init) if !host.announced => {
                 host.announced = true;
+                install_shortcuts(shortcuts.clone());
                 let engine = host.engine;
                 let _ = host.events.send(SurfaceEvent::Ready {
                     name: engine.name.to_string(),
@@ -108,6 +127,7 @@ pub fn launch(startup: Startup) -> Result<(), RoverError> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                host.page_shown = false;
                 host.window.set_visible(false);
             }
             Event::WindowEvent {
@@ -171,10 +191,19 @@ impl Host {
             SurfaceCommand::Reload { id } => self.reload(&id),
             SurfaceCommand::Stop { id } => self.stop(&id),
             SurfaceCommand::SetVisible(visible) => {
-                self.window.set_visible(visible);
                 if visible {
-                    self.layout_active();
+                    self.follow();
+                } else if let Some(dock) = &mut self.dock {
+                    dock.show = false;
+                    self.hide_page();
+                } else {
+                    self.hide_page();
                 }
+                Ok(())
+            }
+            SurfaceCommand::Dock(target) => {
+                self.dock = Some(target);
+                self.follow();
                 Ok(())
             }
             SurfaceCommand::ClearData => self.clear_data(),
@@ -256,7 +285,6 @@ impl Host {
             },
         );
         self.active = Some(id.clone());
-        self.window.set_visible(true);
         self.layout_active();
         let _ = self.events.send(SurfaceEvent::Opened { id, url });
         Ok(())
@@ -271,7 +299,6 @@ impl Host {
         slot.pending = Some(NavMove::Load);
         slot.view.load_url(url).map_err(|err| err.to_string())?;
         self.active = Some(id.to_string());
-        self.window.set_visible(true);
         self.layout_active();
         Ok(())
     }
@@ -282,7 +309,6 @@ impl Host {
         }
         self.active = Some(id.to_string());
         self.hide_inactive(Some(id));
-        self.window.set_visible(true);
         self.layout_active();
         Ok(())
     }
@@ -291,7 +317,7 @@ impl Host {
         self.tabs.remove(id);
         if self.active.as_deref() == Some(id) {
             self.active = None;
-            self.window.set_visible(false);
+            self.hide_page();
         }
         let _ = self
             .events
@@ -402,6 +428,80 @@ impl Host {
         };
         let _ = slot.view.set_bounds(view_bounds(&self.window));
         let _ = slot.view.set_visible(true);
+    }
+
+    fn follow(&mut self) {
+        let Some(dock) = self.dock else {
+            return;
+        };
+        if !dock.show || dock.cells.width < 2 || dock.cells.height < 2 {
+            self.hide_page();
+            self.publish(false, "");
+            return;
+        }
+        let window = dock::terminal_window(dock.cols, dock.rows, dock.reports.cell);
+        let grid = dock::grid_for(
+            &dock.reports,
+            dock.cols,
+            dock.rows,
+            window.map(|item| item.frame),
+        );
+        let Some(grid) = grid else {
+            self.hide_page();
+            self.publish(
+                false,
+                "The page stays in this area once the terminal reports its screen position.",
+            );
+            return;
+        };
+        if !dock::foreground_allows() {
+            self.hide_page();
+            return;
+        }
+        let frame = dock::map_cells(&grid, dock.cells);
+        if frame.width < 2.0 || frame.height < 2.0 {
+            self.hide_page();
+            return;
+        }
+        let moved = self.frame.is_none_or(|current| {
+            (current.x - frame.x).abs() > 0.5
+                || (current.y - frame.y).abs() > 0.5
+                || (current.width - frame.width).abs() > 0.5
+                || (current.height - frame.height).abs() > 0.5
+        });
+        if moved {
+            self.frame = Some(frame);
+            self.window
+                .set_inner_size(LogicalSize::new(frame.width, frame.height));
+            self.window
+                .set_outer_position(LogicalPosition::new(frame.x, frame.y));
+            self.layout_active();
+        }
+        if !self.page_shown {
+            self.page_shown = true;
+            show_page(&self.window);
+            self.layout_active();
+        }
+        self.publish(true, "");
+    }
+
+    fn hide_page(&mut self) {
+        self.frame = None;
+        if self.page_shown {
+            self.page_shown = false;
+            self.window.set_visible(false);
+        }
+    }
+
+    fn publish(&mut self, placed: bool, detail: &str) {
+        if self.placed == Some(placed) {
+            return;
+        }
+        self.placed = Some(placed);
+        let _ = self.events.send(SurfaceEvent::Placement {
+            placed,
+            detail: detail.to_string(),
+        });
     }
 }
 
@@ -514,6 +614,153 @@ fn download_name(url: &str) -> String {
     } else {
         name
     }
+}
+
+fn page_window(
+    event_loop: &tao::event_loop::EventLoop<SurfaceCommand>,
+) -> Result<Window, RoverError> {
+    let mut builder = WindowBuilder::new()
+        .with_title("Rover")
+        .with_inner_size(LogicalSize::new(2.0, 2.0))
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_focused(false)
+        .with_visible(false)
+        .with_always_on_top(true);
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::WindowBuilderExtMacOS;
+        builder = builder
+            .with_has_shadow(false)
+            .with_movable_by_window_background(false)
+            .with_titlebar_hidden(true)
+            .with_automatic_window_tabbing(false);
+    }
+    builder
+        .build(event_loop)
+        .map_err(|err| RoverError::Launch(err.to_string()))
+}
+
+fn prepare_loop(event_loop: &mut tao::event_loop::EventLoop<SurfaceCommand>) {
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        event_loop.set_dock_visibility(false);
+        event_loop.set_activate_ignoring_other_apps(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = event_loop;
+    }
+}
+
+fn prepare_page_window(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+        use tao::platform::macos::WindowExtMacOS;
+        let ptr = window.ns_window().cast::<NSWindow>();
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let ns = &*ptr;
+            ns.setHasShadow(false);
+            ns.setMovable(false);
+            ns.setHidesOnDeactivate(false);
+            ns.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle
+                    | NSWindowCollectionBehavior::Transient,
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+    }
+}
+
+fn show_page(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWindow;
+        use tao::platform::macos::WindowExtMacOS;
+        let ptr = window.ns_window().cast::<NSWindow>();
+        if ptr.is_null() {
+            return;
+        }
+        unsafe { (*ptr).orderFrontRegardless() };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.set_visible(true);
+    }
+}
+
+fn install_shortcuts(events: std::sync::mpsc::Sender<SurfaceEvent>) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
+        let block =
+            block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+                let event = unsafe { event.as_ref() };
+                let flags = event.modifierFlags();
+                let control = flags.contains(NSEventModifierFlags::Control);
+                let command = flags.contains(NSEventModifierFlags::Command);
+                let text = event
+                    .charactersIgnoringModifiers()
+                    .map(|value| ns_string(&value))
+                    .unwrap_or_default();
+                let key = event.keyCode();
+                let shortcut = if key == 53 {
+                    Some(Shortcut::Cancel)
+                } else if key == 122 {
+                    Some(Shortcut::Help)
+                } else if key == 120 {
+                    Some(Shortcut::Presentation)
+                } else if control && !command {
+                    match text.to_ascii_lowercase().as_str() {
+                        "l" => Some(Shortcut::Address),
+                        "t" => Some(Shortcut::NewTab),
+                        "w" => Some(Shortcut::CloseTab),
+                        "r" => Some(Shortcut::Reload),
+                        "q" => Some(Shortcut::Quit),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(shortcut) = shortcut {
+                    let _ = events.send(SurfaceEvent::Shortcut(shortcut));
+                    dock::activate_terminal();
+                    std::ptr::null_mut()
+                } else {
+                    std::ptr::from_ref(event).cast_mut()
+                }
+            });
+        let block = Box::leak(Box::new(block));
+        if let Some(monitor) = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, block)
+        } {
+            std::mem::forget(monitor);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = events;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ns_string(value: &objc2_foundation::NSString) -> String {
+    let ptr = value.UTF8String();
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
 fn init_platform() -> Result<(), RoverError> {

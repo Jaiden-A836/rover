@@ -1,13 +1,13 @@
 # Rover
 
-Rover is a terminal browser. The terminal draws the address bar, tabs, and settings. Websites render in a native window that Rover owns.
+Rover is a terminal browser. The terminal draws the address bar, tabs, and settings. The platform web engine draws the website in Rover's browsing area.
 
-That window embeds the platform web engine. It does not launch Chrome, Safari, Firefox, Brave, or Edge. Rover does not implement HTML, CSS, or JavaScript itself.
+Rover embeds that engine. It does not launch Chrome, Safari, Firefox, Brave, or Edge, and it does not open a second browser window. Rover does not implement HTML, CSS, or JavaScript itself.
 
 ## Features
 
 - Terminal interface with keyboard and mouse support.
-- Embedded page window using the platform web engine.
+- The platform web engine draws the page in the terminal's browsing area.
 - Tabs, location bar, search, back, forward, reload, and stop, kept in sync with that window.
 - Local bookmarks, history, and download records.
 - Compact settings, including the rendering engine id.
@@ -65,7 +65,7 @@ Press `p` on a row only when you want a different dedicated profile directory fo
 | Windows | WebView2 | Implemented. Requires the WebView2 runtime. Edge is not launched. Not run here. |
 | Linux | WebKitGTK 4.1 | Implemented. Requires WebKitGTK. Firefox is not launched. Not run here. |
 
-The page window does not use Kitty, iTerm2, or Sixel. A normal terminal is enough for the controls. `NO_COLOR` turns terminal colors off.
+The page surface does not use Kitty, iTerm2, or Sixel. A normal terminal is enough. Rover places a borderless webview over the browsing area and keeps its own address bar and tabs. `NO_COLOR` turns terminal colors off.
 
 Chromium and Firefox automation adapters remain available to `--check-browser`. They are not the embedded page window. Controlling a browser over CDP or WebDriver does not put its window inside Rover.
 
@@ -76,7 +76,7 @@ terminal interface, tabs, bookmarks, history, settings
                     |
                  Rover core
                     |
-           embedded page window
+           page surface docked to the terminal content area
                     |
      WKWebView / WebView2 / WebKitGTK
 ```
@@ -142,7 +142,7 @@ The location field accepts a URL or a search. `javascript:` and `vbscript:` are 
 
 The home screen can show the Rover wordmark, a welcome sentence, and a few shortcuts. In Settings, Home screen can be minimal, the wordmark and welcome sentence can be hidden, and a local image can be used as wallpaper. Terminals without truecolor keep the Forge background.
 
-Websites render in Rover's window. `f2` switches the terminal between a short note and the home-style page text. File uploads and page interaction happen in the Rover window.
+Websites render in the browsing area under Rover's tabs and address bar. `f2` hides that surface and shows the terminal page text. Click, scroll, and type in the page there. Click the address bar, or press `esc` or `ctrl+l`, to use the terminal again.
 
 ## Keyboard
 
@@ -174,7 +174,7 @@ In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits
 
 ## Mouse
 
-Click the navigation controls, the location field, the browser name, a tab, a link, a settings row, or a browser row. Drag inside the page to scroll. The scroll wheel moves the page, the open list, or the sidebar under the pointer. Middle click or right click opens a link in a new tab. Right click a tab, or click its `x`, to close it. Click the sidebar heading to close the sidebar. Click `text`, `screenshot`, or `window` in the status bar to change presentation, and click `? help` for help.
+Click the navigation controls, the location field, the browser name, a tab, a link, a settings row, or a browser row. On the embedded page, click, select, and scroll the website itself. Middle click or right click opens a link in a new tab. Right click a tab, or click its `x`, to close it. Click the sidebar heading to close the sidebar. Click `Page`, `Picture`, or `Embedded` in the status bar to change presentation, and click `? help` for help.
 
 ## Privacy
 
@@ -222,7 +222,8 @@ cargo build --release
 ## Limitations
 
 - The embedded engine is the platform webview: WebKit on macOS, WebView2 on Windows, WebKitGTK on Linux. Rover does not ship Chromium or Firefox and does not embed installed browser applications.
-- Linux and Windows embedded builds are implemented and were not run here.
-- The terminal does not draw the page. Interaction with the website happens in Rover's window.
+- A terminal cell grid cannot parent a native webview. Rover docks a borderless surface to the browsing rectangle. That surface has no address bar, tabs, or toolbar.
+- Placement needs the terminal's screen position. macOS uses the terminal window plus xterm position reports. Windows uses the console window. Linux uses the position report only, so moving the terminal is not tracked until Rover starts again. An editor pane that does not report its position keeps the page hidden.
+- Linux and Windows builds were not run here.
 - Download completion is reported. Byte-by-byte progress is not.
-- On macOS, closing the page window hides it. Quit from the terminal.
+- Quit from the terminal.

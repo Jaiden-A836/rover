@@ -1,10 +1,12 @@
 //! Embedded rendering surface owned by Rover.
 //!
-//! The terminal draws navigation. A native window created by Rover hosts the
-//! platform webview. Installed browser applications are not launched and are
-//! not treated as this surface.
+//! The terminal draws navigation. The platform webview draws the page into
+//! Rover's browsing area. Installed browser applications are not launched.
 
+mod dock;
 mod host;
+
+pub use dock::{Cells, DockTarget, Reports, probe_reports};
 
 use crate::error::RoverError;
 use crate::storage;
@@ -35,7 +37,7 @@ pub const fn platform_engine() -> EngineInfo {
             id: "webkit",
             name: "WebKit",
             available: true,
-            requirement: "Embedded WKWebView in a Rover window. macOS WebKit is already installed. Safari is not launched.",
+            requirement: "WebKit draws the page in Rover's terminal. Safari is not launched.",
         }
     }
     #[cfg(target_os = "windows")]
@@ -44,7 +46,7 @@ pub const fn platform_engine() -> EngineInfo {
             id: "webview2",
             name: "WebView2",
             available: true,
-            requirement: "Embedded WebView2 in a Rover window. The WebView2 runtime must be installed. Microsoft Edge is not launched.",
+            requirement: "WebView2 draws the page in Rover's terminal. Microsoft Edge is not launched.",
         }
     }
     #[cfg(target_os = "linux")]
@@ -53,7 +55,7 @@ pub const fn platform_engine() -> EngineInfo {
             id: "webkitgtk",
             name: "WebKitGTK",
             available: true,
-            requirement: "Embedded WebKitGTK in a Rover window. Install WebKitGTK 4.1. Firefox is not launched.",
+            requirement: "WebKitGTK draws the page in Rover's terminal. Firefox is not launched.",
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -223,8 +225,10 @@ pub enum SurfaceCommand {
         /// Rover tab id.
         id: String,
     },
-    /// Show or hide the Rover window.
+    /// Show or hide the page surface.
     SetVisible(bool),
+    /// Move the page surface onto the terminal content area.
+    Dock(DockTarget),
     /// Clear stored site data.
     ClearData,
     /// Internal: a document finished or started loading.
@@ -261,6 +265,27 @@ pub enum SurfaceCommand {
     },
     /// Close the window loop.
     Shutdown,
+}
+
+/// A shortcut handled by Rover while the page is focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    /// Open the address bar.
+    Address,
+    /// Open a tab.
+    NewTab,
+    /// Close the current tab.
+    CloseTab,
+    /// Reload the page.
+    Reload,
+    /// Quit Rover.
+    Quit,
+    /// Open help.
+    Help,
+    /// Cycle presentation.
+    Presentation,
+    /// Leave the page keyboard and cancel the current overlay.
+    Cancel,
 }
 
 /// What the terminal needs to know about the surface.
@@ -319,6 +344,15 @@ pub enum SurfaceEvent {
         /// URL to open as a Rover tab.
         url: String,
     },
+    /// The page surface was placed, or placement failed.
+    Placement {
+        /// The page covers the terminal content area.
+        placed: bool,
+        /// Why it is hidden, when `placed` is false.
+        detail: String,
+    },
+    /// A Rover shortcut pressed while the page had the keyboard.
+    Shortcut(Shortcut),
     /// A download ended.
     Download {
         /// Source URL.

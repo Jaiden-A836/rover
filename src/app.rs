@@ -61,7 +61,7 @@ pub enum Presentation {
     Document,
     /// Browser screenshot.
     Screenshot,
-    /// The browser's own window.
+    /// The page drawn in the terminal's browsing area.
     Native,
 }
 
@@ -235,6 +235,12 @@ pub struct App {
     picker_index: usize,
     wallpaper_cache: Option<WallpaperCache>,
     last_title: String,
+    pub(crate) term_cols: u16,
+    pub(crate) term_rows: u16,
+    reports: surface::Reports,
+    dock_stamp: Option<(bool, u16, u16, u16, u16, u16, u16)>,
+    pub(crate) dock_placed: bool,
+    pub(crate) dock_detail: String,
 }
 
 struct WallpaperCache {
@@ -341,6 +347,12 @@ impl App {
             picker_index: 0,
             wallpaper_cache: None,
             last_title: String::new(),
+            term_cols: 80,
+            term_rows: 24,
+            reports: surface::Reports::default(),
+            dock_stamp: None,
+            dock_placed: false,
+            dock_detail: String::new(),
         };
         if launch {
             app.engine = Some(EngineHandle::spawn());
@@ -514,10 +526,12 @@ impl App {
     pub async fn run_tui(mut self) -> Result<(), RoverError> {
         let mut terminal = setup_terminal()?;
         let _guard = TerminalGuard;
+        self.reports = surface::probe_reports();
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
+            self.sync_dock();
             self.set_window_title();
             let loading = self.is_loading();
             let wait = if matches!(self.mode, Mode::Prompt(_)) || loading {
@@ -1387,7 +1401,7 @@ impl App {
             } else {
                 Presentation::Native
             };
-            self.status = "The website is in Rover's window.".into();
+            self.status = "The page is drawn in the terminal.".into();
             return;
         }
         self.presentation = Presentation::Document;
@@ -2302,6 +2316,55 @@ impl App {
         self.send_surface(SurfaceCommand::Activate { id });
     }
 
+    fn sync_dock(&mut self) {
+        if self.surface.is_none() {
+            return;
+        }
+        let show = matches!(self.presentation, Presentation::Native)
+            && matches!(self.mode, Mode::Browse)
+            && self.tabs.current().is_some_and(|tab| !tab.is_local());
+        let area = self.hits.content.unwrap_or_default();
+        let stamp = (
+            show,
+            self.term_cols,
+            self.term_rows,
+            area.x,
+            area.y,
+            area.width,
+            area.height,
+        );
+        if self.dock_stamp == Some(stamp) {
+            return;
+        }
+        self.dock_stamp = Some(stamp);
+        self.send_surface(SurfaceCommand::Dock(surface::DockTarget {
+            show: show && area.width > 1 && area.height > 1,
+            cols: self.term_cols.max(1),
+            rows: self.term_rows.max(1),
+            cells: surface::Cells {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: area.height,
+            },
+            reports: self.reports,
+        }));
+    }
+
+    fn on_shortcut(&mut self, shortcut: surface::Shortcut) {
+        let action = match shortcut {
+            surface::Shortcut::Address => Action::Location,
+            surface::Shortcut::NewTab => Action::NewTab,
+            surface::Shortcut::CloseTab => Action::CloseTab,
+            surface::Shortcut::Reload => Action::Reload,
+            surface::Shortcut::Quit => Action::Quit,
+            surface::Shortcut::Help => Action::Help,
+            surface::Shortcut::Presentation => Action::Presentation,
+            surface::Shortcut::Cancel => Action::Cancel,
+        };
+        self.apply(action);
+    }
+
     fn send_surface(&mut self, command: SurfaceCommand) {
         if let Some(surface) = &self.surface {
             surface.send(command);
@@ -2346,6 +2409,11 @@ impl App {
                 self.startup_done = true;
                 self.open_startup();
             }
+            SurfaceEvent::Placement { placed, detail } => {
+                self.dock_placed = placed;
+                self.dock_detail = detail;
+            }
+            SurfaceEvent::Shortcut(shortcut) => self.on_shortcut(shortcut),
             SurfaceEvent::Failed { message } => {
                 self.connecting = false;
                 self.fail(message);

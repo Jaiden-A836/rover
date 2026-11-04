@@ -23,7 +23,9 @@ use crate::storage::{self, JsonStore};
 use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
 use crate::ui::{self, HitMap};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -31,6 +33,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Position;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -186,6 +189,8 @@ pub struct App {
     pub tick: u64,
     /// Click targets.
     pub hits: HitMap,
+    /// Cell under the pointer.
+    pub hover: Option<Position>,
     /// Terminal capabilities.
     pub caps: TerminalCaps,
     /// Content width from the last frame.
@@ -206,6 +211,17 @@ pub struct App {
     reopen_url: Option<String>,
     startup_done: bool,
     engine: Option<EngineHandle>,
+    press: Option<Press>,
+}
+
+struct Press {
+    column: u16,
+    row: u16,
+    moved: bool,
+    scroll: u16,
+    sidebar_index: usize,
+    settings_index: usize,
+    browser_index: usize,
 }
 
 impl App {
@@ -270,6 +286,7 @@ impl App {
             quit: false,
             tick: 0,
             hits: HitMap::default(),
+            hover: None,
             caps,
             content_width: 80,
             content_height: 24,
@@ -282,6 +299,7 @@ impl App {
             reopen_url: None,
             startup_done: false,
             engine: None,
+            press: None,
         };
         if launch {
             app.engine = Some(EngineHandle::spawn());
@@ -439,14 +457,127 @@ impl App {
     }
 
     fn on_terminal(&mut self, event: Event) {
-        let action = match event {
-            Event::Key(key) => input::key_action(self, key),
-            Event::Mouse(mouse) => input::mouse_action(&self.hits, mouse),
-            Event::Resize(_, _) => None,
-            _ => None,
+        match event {
+            Event::Key(key) => {
+                if let Some(action) = input::key_action(self, key) {
+                    self.apply(action);
+                }
+            }
+            Event::Mouse(mouse) => self.on_mouse(mouse),
+            _ => {}
+        }
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        let position = Position::new(mouse.column, mouse.row);
+        self.hover = Some(position);
+        match mouse.kind {
+            MouseEventKind::Down(_) => self.begin_press(position),
+            MouseEventKind::Drag(_) => self.drag_press(position),
+            MouseEventKind::Up(_)
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                let dragged = self.finish_press(mouse.kind);
+                if dragged {
+                    return;
+                }
+                if let Some(action) = input::mouse_action(&self.hits, mouse) {
+                    self.prepare_mouse(action.clone());
+                    self.apply(action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn begin_press(&mut self, position: Position) {
+        let scroll = self.tabs.current().map(|tab| tab.scroll).unwrap_or(0);
+        self.press = Some(Press {
+            column: position.x,
+            row: position.y,
+            moved: false,
+            scroll,
+            sidebar_index: self.sidebar_index,
+            settings_index: self.settings_index,
+            browser_index: self.browser_index,
+        });
+    }
+
+    fn drag_press(&mut self, position: Position) {
+        let Some((origin, scroll, sidebar_index, settings_index, browser_index)) =
+            self.press.as_mut().and_then(|press| {
+                let dy = position.y as i32 - press.row as i32;
+                let dx = position.x as i32 - press.column as i32;
+                if dy.abs() < 1 && dx.abs() < 2 {
+                    return None;
+                }
+                press.moved = true;
+                Some((
+                    Position::new(press.column, press.row),
+                    press.scroll as i32 - dy,
+                    press.sidebar_index as i32 + dy,
+                    press.settings_index as i32 + dy,
+                    press.browser_index as i32 + dy,
+                ))
+            })
+        else {
+            return;
         };
-        if let Some(action) = action {
-            self.apply(action);
+        let in_sidebar = self
+            .hits
+            .sidebar_area
+            .is_some_and(|area| area.contains(origin));
+        let in_list = self
+            .hits
+            .list_area
+            .is_some_and(|area| area.contains(origin));
+        let panel = self.hits.panel;
+        if in_sidebar {
+            let len = self.sidebar_rows().len();
+            if len > 0 {
+                self.sidebar_index = sidebar_index.clamp(0, len as i32 - 1) as usize;
+            }
+        } else if in_list && matches!(panel, Some(crate::ui::Panel::Settings)) {
+            let len = SettingKey::all().len();
+            self.settings_index = settings_index.clamp(0, len as i32 - 1) as usize;
+        } else if in_list && matches!(panel, Some(crate::ui::Panel::Browsers { .. })) {
+            let len = self.browsers.len();
+            if len > 0 {
+                self.browser_index = browser_index.clamp(0, len as i32 - 1) as usize;
+            }
+        } else {
+            self.set_scroll(scroll);
+        }
+    }
+
+    fn finish_press(&mut self, kind: MouseEventKind) -> bool {
+        let moved = self.press.take().is_some_and(|press| press.moved);
+        matches!(kind, MouseEventKind::Up(_)) && moved
+    }
+
+    fn prepare_mouse(&mut self, action: Action) {
+        let leave_overlay = matches!(
+            action,
+            Action::SelectTab(_)
+                | Action::CloseTabAt(_)
+                | Action::NewTab
+                | Action::Back
+                | Action::Forward
+                | Action::Reload
+                | Action::Stop
+                | Action::ActivateId { .. }
+                | Action::SidebarActivate { .. }
+                | Action::Location
+        );
+        if leave_overlay
+            && matches!(
+                self.mode,
+                Mode::Help | Mode::Settings | Mode::Browsers | Mode::Prompt(_)
+            )
+        {
+            self.mode = Mode::Browse;
         }
     }
 
@@ -463,6 +594,7 @@ impl App {
             Action::Stop => self.with_tab(|id| EngineCommand::Stop { tab: id }),
             Action::NewTab => self.send(EngineCommand::NewTab { url: None }),
             Action::CloseTab => self.close_tab(),
+            Action::CloseTabAt(index) => self.close_tab_at(index),
             Action::NextTab => self.cycle_tab(1),
             Action::PrevTab => self.cycle_tab(-1),
             Action::SelectTab(index) => {
@@ -499,11 +631,19 @@ impl App {
                 let len = SettingKey::all().len();
                 self.settings_index = shift_index(self.settings_index, len, delta);
             }
+            Action::SettingPick(index) => self.pick_setting(index),
             Action::SettingCycle(delta) => self.cycle_setting(delta),
             Action::SettingEdit => self.edit_setting(),
             Action::BrowserMove(delta) => {
                 let len = self.browsers.len();
                 self.browser_index = shift_index(self.browser_index, len, delta);
+            }
+            Action::BrowserPick(index) => {
+                if self.browser_index == index {
+                    self.connect_selected_browser();
+                } else {
+                    self.browser_index = index;
+                }
             }
             Action::BrowserConnect => self.connect_selected_browser(),
             Action::BrowserAdd => {
@@ -513,10 +653,11 @@ impl App {
                 self.open_prompt(PromptKind::ProfileDir, "Profile directory", String::new())
             }
             Action::SidebarMove(delta) => self.move_sidebar(delta),
-            Action::SidebarPick(index) => {
+            Action::SidebarActivate { index, new_tab } => {
                 self.sidebar_index = index;
-                self.open_sidebar(false);
+                self.open_sidebar(new_tab);
             }
+            Action::CloseSidebar => self.sidebar = Sidebar::Hidden,
             Action::SidebarOpen { new_tab } => self.open_sidebar(new_tab),
             Action::SidebarRemove => self.remove_sidebar(),
             Action::SidebarEdit => self.edit_sidebar_title(),
@@ -534,6 +675,7 @@ impl App {
             Action::Backspace => self.backspace(),
             Action::MoveCursor(delta) => self.move_cursor(delta),
             Action::ClearLine => self.clear_prompt(),
+            Action::PlaceCursor(cursor) => self.place_cursor(cursor),
         }
     }
 
@@ -876,7 +1018,11 @@ impl App {
     }
 
     fn close_tab(&mut self) {
-        let Some(tab) = self.tabs.current() else {
+        self.close_tab_at(self.tabs.active);
+    }
+
+    fn close_tab_at(&mut self, index: usize) {
+        let Some(tab) = self.tabs.tabs.get(index) else {
             return;
         };
         if tab.is_local() {
@@ -935,6 +1081,18 @@ impl App {
         tab.scroll = (tab.scroll as i32 + delta).clamp(0, max) as u16;
     }
 
+    fn set_scroll(&mut self, scroll: i32) {
+        let width = self.content_width.max(8) as usize;
+        let height = self.content_height.max(1);
+        let density = self.settings.interface.density;
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        let len = layout(&tab.content, width, density).len() as i32;
+        let max = (len - height as i32).max(0);
+        tab.scroll = scroll.clamp(0, max) as u16;
+    }
+
     fn jump(&mut self, top: bool) {
         let Some(tab) = self.tabs.current_mut() else {
             return;
@@ -963,20 +1121,23 @@ impl App {
     }
 
     fn activate_element(&mut self, element_id: String, href: Option<String>, new_tab: bool) {
-        let kind = self
-            .tabs
-            .current()
-            .and_then(|tab| {
-                interactive(&layout(
-                    &tab.content,
-                    self.content_width.max(8) as usize,
-                    self.settings.interface.density,
-                ))
+        let width = self.content_width.max(8) as usize;
+        let density = self.settings.interface.density;
+        let located = self.tabs.current().and_then(|tab| {
+            interactive(&layout(&tab.content, width, density))
                 .into_iter()
-                .find(|item| item.element_id == element_id)
-                .map(|item| item.kind)
-            })
-            .unwrap_or(InteractiveKind::Link);
+                .enumerate()
+                .find(|(_, item)| item.element_id == element_id)
+                .map(|(index, item)| (index, item.kind))
+        });
+        let kind = if let Some((index, kind)) = located {
+            if let Some(tab) = self.tabs.current_mut() {
+                tab.selected = index;
+            }
+            kind
+        } else {
+            InteractiveKind::Link
+        };
         match kind {
             InteractiveKind::Link => {
                 if let Some(href) = href {
@@ -1080,6 +1241,19 @@ impl App {
         match copy_text(&text) {
             Ok(()) => self.status = "Copied.".into(),
             Err(err) => self.fail(err),
+        }
+    }
+
+    fn pick_setting(&mut self, index: usize) {
+        if self.settings_index == index {
+            let cycles = SettingKey::all().get(index).is_some_and(|key| key.cycles());
+            if cycles {
+                self.cycle_setting(1);
+            } else {
+                self.edit_setting();
+            }
+        } else {
+            self.settings_index = index;
         }
     }
 
@@ -1542,6 +1716,14 @@ impl App {
         };
         let len = prompt.buffer.chars().count() as i32;
         prompt.cursor = (prompt.cursor as i32 + delta).clamp(0, len) as usize;
+    }
+
+    fn place_cursor(&mut self, cursor: usize) {
+        let Mode::Prompt(prompt) = &mut self.mode else {
+            return;
+        };
+        let len = prompt.buffer.chars().count();
+        prompt.cursor = cursor.min(len);
     }
 
     fn clear_prompt(&mut self) {

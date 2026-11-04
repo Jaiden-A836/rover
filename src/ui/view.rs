@@ -5,9 +5,9 @@ use crate::content::present::{interactive, layout};
 use crate::content::{LineStyle, VisualLine};
 use crate::input::help_lines;
 use crate::settings::SettingKey;
-use crate::ui::{HitMap, LineHit, Theme, fit};
+use crate::ui::{HitMap, LineHit, Panel, Theme, fit};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
@@ -39,17 +39,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_nav(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
+    fill(frame, area, theme.panel);
     let can_back = app.tabs.current().is_some_and(|tab| tab.can_back);
     let can_forward = app.tabs.current().is_some_and(|tab| tab.can_forward);
     let mut x = area.x;
+    let _mark = place(frame, area.y, &mut x, 3, "><", theme.accent, theme.panel);
     app.hits.back = Some(place(
         frame,
         area.y,
         &mut x,
         3,
         "<",
-        if can_back { theme.accent } else { theme.muted },
-        theme,
+        if can_back { theme.accent } else { theme.steel },
+        theme.panel,
     ));
     app.hits.forward = Some(place(
         frame,
@@ -60,12 +62,28 @@ fn draw_nav(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         if can_forward {
             theme.accent
         } else {
-            theme.muted
+            theme.steel
         },
-        theme,
+        theme.panel,
     ));
-    app.hits.reload = Some(place(frame, area.y, &mut x, 3, "R", theme.accent, theme));
-    app.hits.stop = Some(place(frame, area.y, &mut x, 3, "X", theme.danger, theme));
+    app.hits.reload = Some(place(
+        frame,
+        area.y,
+        &mut x,
+        3,
+        "R",
+        theme.accent,
+        theme.panel,
+    ));
+    app.hits.stop = Some(place(
+        frame,
+        area.y,
+        &mut x,
+        3,
+        "X",
+        theme.rust,
+        theme.panel,
+    ));
     let browser = fit(&app.browser_label(), 18);
     let browser_width = (browser.chars().count() as u16)
         .saturating_add(1)
@@ -81,11 +99,15 @@ fn draw_nav(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         height: 1,
     };
     app.hits.url = Some(url_rect);
+    if let Mode::Prompt(prompt) = &app.mode {
+        app.hits.editing = true;
+        app.hits.prompt_origin = prompt.title.chars().count() as u16 + 1;
+    }
     let url = app.location_text();
     let url_style = if matches!(app.mode, Mode::Prompt(_)) {
-        Style::default().fg(theme.accent).bg(theme.panel)
+        Style::default().fg(theme.accent).bg(theme.field)
     } else {
-        Style::default().fg(theme.text).bg(theme.bg)
+        Style::default().fg(theme.text).bg(theme.field)
     };
     frame.render_widget(
         Line::from(Span::styled(fit(&url, url_width as usize), url_style)),
@@ -101,32 +123,45 @@ fn draw_nav(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     frame.render_widget(
         Line::from(Span::styled(
             fit(&browser, browser_width as usize),
-            Style::default().fg(theme.accent),
+            Style::default().fg(if app.connected {
+                theme.accent
+            } else {
+                theme.steel
+            }),
         )),
         browser_rect,
     );
 }
 
 fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
+    fill(frame, area, theme.bg);
     let mut x = area.x;
     for (index, tab) in app.tabs.tabs.iter().enumerate() {
         if x + 6 >= area.right().saturating_sub(3) {
             break;
         }
         let width = 16.min(area.right().saturating_sub(4).saturating_sub(x));
+        let closable = !tab.is_local();
+        let title_width = width.saturating_sub(if closable { 2 } else { 0 });
         let title = format!(
             " {} {}",
             index + 1,
-            fit(&tab.title, width.saturating_sub(3) as usize)
+            fit(&tab.title, title_width.saturating_sub(3) as usize)
         );
-        let style = if index == app.tabs.active {
-            Style::default()
-                .fg(theme.accent)
-                .bg(theme.panel)
-                .add_modifier(Modifier::BOLD)
+        let hovered = hovered(app, x, area.y, width);
+        let background = if index == app.tabs.active {
+            theme.panel
+        } else if hovered {
+            theme.field
         } else {
-            Style::default().fg(theme.muted).bg(theme.bg)
+            theme.bg
         };
+        let foreground = if index == app.tabs.active || hovered {
+            theme.text
+        } else {
+            theme.steel
+        };
+        let style = Style::default().fg(foreground).bg(background);
         let rect = Rect {
             x,
             y: area.y,
@@ -134,9 +169,25 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             height: 1,
         };
         frame.render_widget(
-            Line::from(Span::styled(fit(&title, width as usize), style)),
+            Line::from(Span::styled(fit(&title, title_width as usize), style)),
             rect,
         );
+        if closable {
+            let close = Rect {
+                x: rect.x + rect.width - 2,
+                y: area.y,
+                width: 2,
+                height: 1,
+            };
+            frame.render_widget(
+                Line::from(Span::styled(
+                    "x",
+                    Style::default().fg(theme.rust).bg(background),
+                )),
+                close,
+            );
+            app.hits.tab_close.push((close, index));
+        }
         app.hits.tabs.push((rect, index));
         x += width;
     }
@@ -166,10 +217,47 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     } else {
         (area, None)
     };
+    app.hits.content = Some(main);
+    let hover = app.hover;
     match app.mode {
-        Mode::Help => draw_lines(frame, main, help_view(app), theme, false),
-        Mode::Settings => draw_lines(frame, main, settings_view(app), theme, false),
-        Mode::Browsers => draw_lines(frame, main, browser_view(app), theme, false),
+        Mode::Help => draw_lines(
+            frame,
+            main,
+            help_view(app),
+            theme,
+            ListDraw {
+                hits: &mut app.hits,
+                panel: Some(Panel::Help),
+                hover,
+                selected: None,
+            },
+        ),
+        Mode::Settings => draw_lines(
+            frame,
+            main,
+            settings_view(app),
+            theme,
+            ListDraw {
+                hits: &mut app.hits,
+                panel: Some(Panel::Settings),
+                hover,
+                selected: Some(app.settings_index + 1),
+            },
+        ),
+        Mode::Browsers => draw_lines(
+            frame,
+            main,
+            browser_view(app),
+            theme,
+            ListDraw {
+                hits: &mut app.hits,
+                panel: Some(Panel::Browsers {
+                    rows: app.browsers.len(),
+                }),
+                hover,
+                selected: Some(app.browser_index + 1),
+            },
+        ),
         Mode::Browse | Mode::Prompt(_) => {
             if matches!(app.presentation, Presentation::Screenshot) {
                 draw_screenshot(frame, app, main, theme);
@@ -211,10 +299,11 @@ fn draw_page(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             height: 1,
         };
         let selected = selected_line == Some(index);
-        frame.render_widget(render_line(line, selected, theme), rect);
+        let hovered = app.hover.is_some_and(|position| rect.contains(position));
+        frame.render_widget(render_line(line, selected, hovered, theme), rect);
         if let Some(id) = &line.element_id {
             app.hits.lines.push(LineHit {
-                y: rect.y,
+                rect,
                 element_id: id.clone(),
                 href: line.href.clone(),
                 kind: line
@@ -284,17 +373,19 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         Sidebar::Downloads => "Downloads",
         Sidebar::Hidden => "",
     };
+    let title_rect = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    app.hits.sidebar_title = Some(title_rect);
     frame.render_widget(
         Line::from(Span::styled(
-            title,
-            Style::default().fg(theme.accent).bg(theme.panel),
+            format!("{title}  x"),
+            Style::default().fg(theme.steel).bg(theme.panel),
         )),
-        Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: 1,
-        },
+        title_rect,
     );
     let rows = app.sidebar_rows();
     for (index, row) in rows
@@ -308,37 +399,83 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             width: area.width,
             height: 1,
         };
-        let style = if index == app.sidebar_index {
-            Style::default().fg(theme.accent).bg(theme.panel)
+        let row_text = fit(row, area.width.saturating_sub(1) as usize);
+        let hovered = app.hover.is_some_and(|position| rect.contains(position));
+        let line = if index == app.sidebar_index {
+            Line::from(vec![
+                Span::styled(">", Style::default().fg(theme.accent).bg(theme.panel)),
+                Span::styled(row_text, Style::default().fg(theme.text).bg(theme.panel)),
+            ])
         } else {
-            Style::default().fg(theme.text).bg(theme.bg)
+            let bg = if hovered { theme.field } else { theme.bg };
+            Line::from(Span::styled(
+                format!(" {row_text}"),
+                Style::default().fg(theme.text).bg(bg),
+            ))
         };
-        frame.render_widget(
-            Line::from(Span::styled(fit(row, area.width as usize), style)),
-            rect,
-        );
+        frame.render_widget(line, rect);
         app.hits.sidebar.push((rect, index));
     }
 }
 
-fn draw_lines(frame: &mut Frame, area: Rect, lines: Vec<String>, theme: &Theme, _selected: bool) {
+struct ListDraw<'a> {
+    hits: &'a mut HitMap,
+    panel: Option<Panel>,
+    hover: Option<Position>,
+    selected: Option<usize>,
+}
+
+fn draw_lines(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<String>,
+    theme: &Theme,
+    list: ListDraw<'_>,
+) {
+    list.hits.panel = list.panel;
+    list.hits.list_area = Some(area);
+    let clickable = match list.panel {
+        Some(Panel::Settings) => crate::settings::SettingKey::all().len(),
+        Some(Panel::Browsers { rows }) => rows,
+        Some(Panel::Help) | None => 0,
+    };
     for (index, line) in lines.iter().take(area.height as usize).enumerate() {
-        frame.render_widget(
-            Line::from(Span::styled(
-                fit(line, area.width as usize),
-                Style::default().fg(theme.text),
-            )),
-            Rect {
-                x: area.x,
-                y: area.y + index as u16,
-                width: area.width,
-                height: 1,
-            },
-        );
+        let rect = Rect {
+            x: area.x,
+            y: area.y + index as u16,
+            width: area.width,
+            height: 1,
+        };
+        if index > 0 && index <= clickable {
+            list.hits.list_rows.push((rect, index - 1));
+        }
+        let chosen = list.selected == Some(index);
+        let under_pointer = list.hover.is_some_and(|position| rect.contains(position));
+        let bg = if chosen {
+            theme.panel
+        } else if under_pointer {
+            theme.field
+        } else {
+            theme.bg
+        };
+        let fitted = fit(line, area.width as usize);
+        let rendered = if let Some(rest) = fitted.strip_prefix('>') {
+            Line::from(vec![
+                Span::styled(">", Style::default().fg(theme.accent).bg(bg)),
+                Span::styled(rest.to_string(), Style::default().fg(theme.text).bg(bg)),
+            ])
+        } else {
+            let mut style = Style::default().fg(theme.text).bg(bg);
+            if index == 0 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            Line::from(Span::styled(fitted, style))
+        };
+        frame.render_widget(rendered, rect);
     }
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let spinner = ["|", "/", "-", "\\"][(app.tick as usize) % 4];
     let state = if app.connecting {
         format!("{spinner} starting")
@@ -355,20 +492,51 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
         Presentation::Screenshot => "screenshot",
         Presentation::Native => "window",
     };
-    let left = format!(" {state}  {presentation}  ");
-    let right = " ctrl+l url  ? help ";
+    let state_label = format!(" {state}  ");
+    let mode_label = format!("{presentation} ");
+    let right = " ? help ";
+    let state_width = state_label.chars().count() as u16;
+    let mode_width = mode_label.chars().count() as u16;
+    let help_width = right.chars().count() as u16;
     let middle_width = area
         .width
-        .saturating_sub(left.chars().count() as u16)
-        .saturating_sub(right.chars().count() as u16);
-    let style = if app.error.is_some() {
-        Style::default().fg(theme.danger).bg(theme.panel)
+        .saturating_sub(state_width)
+        .saturating_sub(mode_width)
+        .saturating_sub(help_width);
+    app.hits.presentation = Some(Rect {
+        x: area.x + state_width,
+        y: area.y,
+        width: mode_width,
+        height: 1,
+    });
+    app.hits.help = Some(Rect {
+        x: area.x + area.width.saturating_sub(help_width),
+        y: area.y,
+        width: help_width,
+        height: 1,
+    });
+    let state_color = if app.error.is_some() {
+        theme.danger
+    } else if app.connecting || app.is_loading() {
+        theme.warn
+    } else if app.connected {
+        theme.ok
     } else {
-        Style::default().fg(theme.muted).bg(theme.panel)
+        theme.steel
     };
-    let text = format!("{left}{}{right}", fit(&message, middle_width as usize));
+    let message_color = if app.error.is_some() {
+        theme.danger
+    } else {
+        theme.muted
+    };
+    let bar = Style::default().bg(theme.panel);
     frame.render_widget(
-        Line::from(Span::styled(fit(&text, area.width as usize), style)),
+        Line::from(vec![
+            Span::styled(state_label, bar.fg(state_color)),
+            Span::styled(mode_label, bar.fg(theme.accent)),
+            Span::styled(fit(&message, middle_width as usize), bar.fg(message_color)),
+            Span::styled(right, bar.fg(theme.steel)),
+        ]),
         area,
     );
 }
@@ -379,7 +547,10 @@ fn help_view(app: &App) -> Vec<String> {
         lines.push(format!("{keys:<28} {action}"));
     }
     lines.push(String::new());
-    lines.push("Mouse: click links, tabs, and the navigation controls. Scroll to move.".into());
+    lines.push(
+        "Mouse: click controls and links. Drag or scroll to move. Right-click a tab to close it."
+            .into(),
+    );
     if app.caps.kitty_graphics {
         lines
             .push("Kitty graphics were detected. Screenshots use truecolor blocks instead.".into());
@@ -407,7 +578,7 @@ fn settings_view(app: &App) -> Vec<String> {
         ));
     }
     lines.push(String::new());
-    lines.push("Left and right change toggles. Enter edits text. Esc closes.".into());
+    lines.push("Click a row to select it. Click it again to change it. Esc closes.".into());
     lines
 }
 
@@ -431,7 +602,7 @@ fn browser_view(app: &App) -> Vec<String> {
         ));
     }
     lines.push(String::new());
-    lines.push("Enter connects. a adds a path. p sets a dedicated profile.".into());
+    lines.push("Click selects. Click again connects. a adds a path. p sets a profile.".into());
     if app.connected {
         lines.push("Capabilities of the connected browser:".into());
         for (name, enabled) in app.capabilities.entries() {
@@ -444,21 +615,45 @@ fn browser_view(app: &App) -> Vec<String> {
     lines
 }
 
-fn render_line(line: &VisualLine, selected: bool, theme: &Theme) -> Line<'static> {
+fn render_line(line: &VisualLine, selected: bool, hovered: bool, theme: &Theme) -> Line<'static> {
     let color = match line.style {
-        LineStyle::Heading(_) => theme.accent,
+        LineStyle::Heading(_) | LineStyle::Body | LineStyle::Code => theme.text,
         LineStyle::Link | LineStyle::Control => theme.accent,
-        LineStyle::Code => theme.text,
         LineStyle::Muted => theme.muted,
-        LineStyle::Body => theme.text,
     };
-    let mut style = Style::default()
-        .fg(color)
-        .bg(if selected { theme.panel } else { theme.bg });
+    let mut style = Style::default().fg(color).bg(if selected {
+        theme.panel
+    } else if hovered && line.element_id.is_some() {
+        theme.field
+    } else {
+        theme.bg
+    });
     if matches!(line.style, LineStyle::Heading(_)) {
         style = style.add_modifier(Modifier::BOLD);
     }
     Line::from(Span::styled(line.text.clone(), style))
+}
+
+fn fill(frame: &mut Frame, area: Rect, color: ratatui::style::Color) {
+    frame.render_widget(
+        Line::from(Span::styled(
+            " ".repeat(area.width as usize),
+            Style::default().bg(color),
+        )),
+        area,
+    );
+}
+
+fn hovered(app: &App, x: u16, y: u16, width: u16) -> bool {
+    app.hover.is_some_and(|position| {
+        Rect {
+            x,
+            y,
+            width,
+            height: 1,
+        }
+        .contains(position)
+    })
 }
 
 fn place(
@@ -468,7 +663,7 @@ fn place(
     width: u16,
     text: &str,
     color: ratatui::style::Color,
-    theme: &Theme,
+    background: ratatui::style::Color,
 ) -> Rect {
     let rect = Rect {
         x: *x,
@@ -479,7 +674,7 @@ fn place(
     frame.render_widget(
         Line::from(Span::styled(
             fit(text, width as usize),
-            Style::default().fg(color).bg(theme.bg),
+            Style::default().fg(color).bg(background),
         )),
         rect,
     );

@@ -1,7 +1,7 @@
 //! Keyboard and mouse actions.
 
 use crate::app::{App, Mode, Sidebar};
-use crate::ui::HitMap;
+use crate::ui::{HitMap, Panel};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
@@ -30,6 +30,8 @@ pub enum Action {
     NewTab,
     /// Close the active tab.
     CloseTab,
+    /// Close a tab by index.
+    CloseTabAt(usize),
     /// Next tab.
     NextTab,
     /// Previous tab.
@@ -73,12 +75,16 @@ pub enum Action {
     Reconnect,
     /// Move the settings cursor.
     SettingMove(i32),
+    /// Select a settings row, or activate it when it is already selected.
+    SettingPick(usize),
     /// Cycle a setting.
     SettingCycle(i32),
     /// Edit the selected setting.
     SettingEdit,
     /// Move the browser cursor.
     BrowserMove(i32),
+    /// Select a browser row, or connect when it is already selected.
+    BrowserPick(usize),
     /// Use the selected browser.
     BrowserConnect,
     /// Add an executable.
@@ -87,8 +93,15 @@ pub enum Action {
     BrowserProfile,
     /// Move the sidebar cursor.
     SidebarMove(i32),
-    /// Select a sidebar row.
-    SidebarPick(usize),
+    /// Open a sidebar row.
+    SidebarActivate {
+        /// Row index.
+        index: usize,
+        /// Open in a new tab.
+        new_tab: bool,
+    },
+    /// Hide the sidebar.
+    CloseSidebar,
     /// Open the sidebar selection.
     SidebarOpen { new_tab: bool },
     /// Remove the sidebar selection.
@@ -111,6 +124,8 @@ pub enum Action {
     MoveCursor(i32),
     /// Clear the prompt.
     ClearLine,
+    /// Move the prompt cursor to a character index.
+    PlaceCursor(usize),
 }
 
 /// Shortcut descriptions used by the help screen.
@@ -138,6 +153,10 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
         ("y", "Copy the selection"),
         ("?  f1", "Help"),
         ("q", "Quit"),
+        (
+            "mouse",
+            "Click controls, drag to scroll, wheel, right-click a tab to close",
+        ),
     ]
 }
 
@@ -273,13 +292,18 @@ fn browse_key(app: &App, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> O
     }
 }
 
-/// Map a mouse event to an action.
+/// Map a click or wheel event to an action.
+///
+/// Button presses and drags are handled by the caller so a drag does not also
+/// activate the control under the pointer.
 pub fn mouse_action(hits: &HitMap, mouse: MouseEvent) -> Option<Action> {
     let position = Position::new(mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::ScrollUp => scroll_target(hits, position, -3),
         MouseEventKind::ScrollDown => scroll_target(hits, position, 3),
-        MouseEventKind::Down(button) => click(hits, position, button),
+        MouseEventKind::ScrollLeft => Some(Action::Back),
+        MouseEventKind::ScrollRight => Some(Action::Forward),
+        MouseEventKind::Up(button) => click(hits, position, button),
         _ => None,
     }
 }
@@ -289,10 +313,16 @@ fn scroll_target(hits: &HitMap, position: Position, delta: i32) -> Option<Action
         .sidebar_area
         .is_some_and(|area| area.contains(position))
     {
-        Some(Action::SidebarMove(delta.signum()))
-    } else {
-        Some(Action::ScrollLines(delta))
+        return Some(Action::SidebarMove(delta.signum()));
     }
+    if hits.list_area.is_some_and(|area| area.contains(position)) {
+        return match hits.panel {
+            Some(Panel::Settings) => Some(Action::SettingMove(delta.signum())),
+            Some(Panel::Browsers { .. }) => Some(Action::BrowserMove(delta.signum())),
+            Some(Panel::Help) | None => Some(Action::ScrollLines(delta)),
+        };
+    }
+    Some(Action::ScrollLines(delta))
 }
 
 fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Action> {
@@ -310,6 +340,13 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
         return Some(Action::Stop);
     }
     if contains(hits.url, position) {
+        if hits.editing {
+            let column = position
+                .x
+                .saturating_sub(hits.url.map(|rect| rect.x).unwrap_or(0));
+            let cursor = column.saturating_sub(hits.prompt_origin) as usize;
+            return Some(Action::PlaceCursor(cursor));
+        }
         return Some(Action::Location);
     }
     if contains(hits.browser, position) {
@@ -318,28 +355,54 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
     if contains(hits.new_tab, position) {
         return Some(Action::NewTab);
     }
-    for (rect, index) in &hits.tabs {
+    for (rect, index) in &hits.tab_close {
         if rect.contains(position) {
-            return Some(Action::SelectTab(*index));
+            return Some(Action::CloseTabAt(*index));
         }
     }
-    for (rect, index) in &hits.sidebar {
+    for (rect, index) in &hits.tabs {
         if rect.contains(position) {
-            return Some(if new_tab {
-                Action::SidebarOpen { new_tab: true }
+            return Some(if button == MouseButton::Right {
+                Action::CloseTabAt(*index)
             } else {
-                Action::SidebarPick(*index)
+                Action::SelectTab(*index)
             });
         }
     }
+    if contains(hits.sidebar_title, position) {
+        return Some(Action::CloseSidebar);
+    }
+    for (rect, index) in &hits.sidebar {
+        if rect.contains(position) {
+            return Some(Action::SidebarActivate {
+                index: *index,
+                new_tab,
+            });
+        }
+    }
+    for (rect, index) in &hits.list_rows {
+        if rect.contains(position) {
+            return match hits.panel {
+                Some(Panel::Settings) => Some(Action::SettingPick(*index)),
+                Some(Panel::Browsers { .. }) => Some(Action::BrowserPick(*index)),
+                Some(Panel::Help) | None => None,
+            };
+        }
+    }
     for line in &hits.lines {
-        if line.y == position.y {
+        if line.rect.contains(position) {
             return Some(Action::ActivateId {
                 element_id: line.element_id.clone(),
                 href: line.href.clone(),
                 new_tab,
             });
         }
+    }
+    if contains(hits.presentation, position) {
+        return Some(Action::Presentation);
+    }
+    if contains(hits.help, position) {
+        return Some(Action::Help);
     }
     None
 }
@@ -362,5 +425,84 @@ mod tests {
             .join(" ");
         assert!(text.contains("ctrl+l"));
         assert!(text.contains('q'));
+    }
+
+    fn event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    #[test]
+    fn mouse_click_waits_for_release() {
+        let hits = HitMap {
+            back: Some(Rect::new(0, 0, 3, 1)),
+            ..HitMap::default()
+        };
+        let press = event(MouseEventKind::Down(MouseButton::Left), 1, 0);
+        assert_eq!(mouse_action(&hits, press), None);
+        let release = event(MouseEventKind::Up(MouseButton::Left), 1, 0);
+        assert_eq!(mouse_action(&hits, release), Some(Action::Back));
+    }
+
+    #[test]
+    fn wheel_over_sidebar_moves_the_sidebar() {
+        let hits = HitMap {
+            sidebar_area: Some(Rect::new(40, 2, 20, 10)),
+            ..HitMap::default()
+        };
+        let wheel = event(MouseEventKind::ScrollDown, 42, 4);
+        assert_eq!(mouse_action(&hits, wheel), Some(Action::SidebarMove(1)));
+    }
+
+    #[test]
+    fn wheel_over_settings_moves_the_list() {
+        let hits = HitMap {
+            panel: Some(Panel::Settings),
+            list_area: Some(Rect::new(0, 2, 40, 10)),
+            ..HitMap::default()
+        };
+        let wheel = event(MouseEventKind::ScrollUp, 4, 5);
+        assert_eq!(mouse_action(&hits, wheel), Some(Action::SettingMove(-1)));
+    }
+
+    #[test]
+    fn click_link_and_middle_click_opens_a_tab() {
+        let mut hits = HitMap::default();
+        hits.lines.push(crate::ui::LineHit {
+            rect: Rect::new(0, 4, 40, 1),
+            element_id: "a".into(),
+            href: Some("https://example.com".into()),
+            kind: crate::interaction::InteractiveKind::Link,
+        });
+        let left = event(MouseEventKind::Up(MouseButton::Left), 3, 4);
+        assert_eq!(
+            mouse_action(&hits, left),
+            Some(Action::ActivateId {
+                element_id: "a".into(),
+                href: Some("https://example.com".into()),
+                new_tab: false,
+            })
+        );
+        let middle = event(MouseEventKind::Up(MouseButton::Middle), 3, 4);
+        assert!(matches!(
+            mouse_action(&hits, middle),
+            Some(Action::ActivateId { new_tab: true, .. })
+        ));
+    }
+
+    #[test]
+    fn click_in_the_prompt_places_the_cursor() {
+        let hits = HitMap {
+            url: Some(Rect::new(10, 0, 30, 1)),
+            editing: true,
+            prompt_origin: 9,
+            ..HitMap::default()
+        };
+        let click = event(MouseEventKind::Up(MouseButton::Left), 22, 0);
+        assert_eq!(mouse_action(&hits, click), Some(Action::PlaceCursor(3)));
     }
 }

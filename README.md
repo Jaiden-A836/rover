@@ -179,7 +179,7 @@ In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits
 
 ## Mouse
 
-Click the navigation controls, the location field, the browser name, a tab, or a link. The scroll wheel moves the page, or the sidebar when the pointer is over it. Middle click opens a link in a new tab.
+Click the navigation controls, the location field, the browser name, a tab, a link, a settings row, or a browser row. Drag inside the page to scroll. The scroll wheel moves the page, the open list, or the sidebar under the pointer. Middle click or right click opens a link in a new tab. Right click a tab, or click its `x`, to close it. Click the sidebar heading to close the sidebar. Click `text`, `screenshot`, or `window` in the status bar to change presentation, and click `? help` for help.
 
 ## Privacy
 

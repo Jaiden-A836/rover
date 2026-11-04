@@ -9,6 +9,20 @@ pub use view::draw;
 use crate::interaction::InteractiveKind;
 use ratatui::layout::Rect;
 
+/// Which full-height panel owns the main area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    /// Settings list.
+    Settings,
+    /// Browser list. `rows` is the number of browsers.
+    Browsers {
+        /// Clickable browser rows under the title.
+        rows: usize,
+    },
+    /// Help text.
+    Help,
+}
+
 /// Click targets from the most recent frame.
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
@@ -36,13 +50,31 @@ pub struct HitMap {
     pub content: Option<Rect>,
     /// Sidebar viewport.
     pub sidebar_area: Option<Rect>,
+    /// Sidebar heading.
+    pub sidebar_title: Option<Rect>,
+    /// Main list or help panel.
+    pub panel: Option<Panel>,
+    /// Area of `panel`.
+    pub list_area: Option<Rect>,
+    /// Clickable rows in `panel`, as indexes into that list.
+    pub list_rows: Vec<(Rect, usize)>,
+    /// Close control for a tab index.
+    pub tab_close: Vec<(Rect, usize)>,
+    /// Presentation label in the status bar.
+    pub presentation: Option<Rect>,
+    /// Help label in the status bar.
+    pub help: Option<Rect>,
+    /// The location field is the open prompt.
+    pub editing: bool,
+    /// Columns from the left of the location field to the prompt text.
+    pub prompt_origin: u16,
 }
 
 /// A clickable content row.
 #[derive(Debug, Clone)]
 pub struct LineHit {
-    /// Terminal row.
-    pub y: u16,
+    /// Terminal cell.
+    pub rect: Rect,
     /// Element id.
     pub element_id: String,
     /// Link URL.

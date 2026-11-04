@@ -15,6 +15,7 @@ use crate::history::History;
 use crate::import_export::{self, DataCategory};
 use crate::input::{self, Action};
 use crate::interaction::{Interaction, InteractiveKind};
+use crate::media::{self, ImageCache};
 use crate::navigation::{Location, is_internal, resolve_location};
 use crate::settings::{
     Density, HomeLayout, SettingKey, Settings, SidebarDefault, StartupBehavior, ThemeChoice,
@@ -200,6 +201,10 @@ pub struct App {
     pub tab_scroll: usize,
     /// Terminal capabilities.
     pub caps: TerminalCaps,
+    /// Decoded page images.
+    pub(crate) images: ImageCache,
+    /// Active terminal graphics protocol.
+    pub(crate) graphics: crate::ui::graphics::Graphics,
     /// Content width from the last frame.
     pub content_width: u16,
     /// Content height from the last frame.
@@ -308,6 +313,8 @@ impl App {
             hover: None,
             tab_scroll: 0,
             caps,
+            images: ImageCache::default(),
+            graphics: crate::ui::graphics::Graphics::text(),
             content_width: 80,
             content_height: 24,
             settings_index: 0,
@@ -494,6 +501,7 @@ impl App {
     pub async fn run_tui(mut self) -> Result<(), RoverError> {
         let mut terminal = setup_terminal()?;
         let _guard = TerminalGuard;
+        self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
@@ -818,6 +826,7 @@ impl App {
                 content,
             } => self.install_page(tab, state, content),
             EngineEvent::Screenshot { tab, png } => self.install_screenshot(tab, png),
+            EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::Download { update } => {
                 self.downloads.upsert(update);
                 let _ = self.store.save_downloads(&self.downloads);
@@ -1771,6 +1780,7 @@ impl App {
             let _ = self.store.save_history(&self.history);
         }
         let _ = self.store.save_session(&self.tabs.session_snapshot());
+        self.request_images(&id, &content);
         self.page_cache.insert(state.url.clone(), content);
         if let Some(error) = state.error {
             self.error = Some(error);
@@ -1778,6 +1788,58 @@ impl App {
             self.error = None;
             self.status = state.url;
         }
+    }
+
+    fn request_images(&mut self, tab: &str, content: &PageContent) {
+        let mut jobs = Vec::new();
+        for block in &content.blocks {
+            let crate::content::Block::Image { id, src, .. } = block else {
+                continue;
+            };
+            if src.is_empty() || self.images.get(src).is_some() {
+                continue;
+            }
+            if src.starts_with("data:") {
+                match media::decode_data_url(src) {
+                    Ok(image) => self.images.insert_ready(src, std::sync::Arc::new(image)),
+                    Err(err) => self.images.insert_failed(src, err),
+                }
+                continue;
+            }
+            if id.is_empty() || self.images.get(src).is_some() {
+                continue;
+            }
+            self.images.insert_pending(src);
+            jobs.push((id.clone(), src.clone()));
+            if jobs.len() == 6 {
+                break;
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.send(EngineCommand::FetchImages {
+            tab: tab.to_string(),
+            images: jobs,
+        });
+    }
+
+    fn install_image(
+        &mut self,
+        src: String,
+        image: Option<std::sync::Arc<image::DynamicImage>>,
+        error: Option<String>,
+    ) {
+        if let Some(image) = image {
+            self.images.insert_ready(&src, image);
+            return;
+        }
+        let message = error.unwrap_or_else(|| "the image could not be shown".into());
+        if message.contains("still loading") {
+            self.images.remove(&src);
+            return;
+        }
+        self.images.insert_failed(&src, message);
     }
 
     fn install_screenshot(&mut self, id: String, png: Vec<u8>) {

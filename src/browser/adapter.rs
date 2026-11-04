@@ -74,6 +74,17 @@ pub trait BrowserAdapter: Send {
     /// Capture a PNG screenshot.
     async fn screenshot(&mut self, target: &str) -> Result<Vec<u8>, RoverError>;
 
+    /// Read one image the page has already extracted.
+    ///
+    /// `id` is the `data-rover-id` on the element. `src` is the document URL,
+    /// used only when the page cannot hand over pixels directly.
+    async fn read_image(
+        &mut self,
+        target: &str,
+        id: &str,
+        src: &str,
+    ) -> Result<Vec<u8>, RoverError>;
+
     /// Tell the browser where to save downloads.
     async fn set_download_dir(&mut self, path: &Path) -> Result<(), RoverError>;
 

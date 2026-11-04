@@ -120,6 +120,7 @@ fn centered(
         href: href.map(str::to_string),
         kind: element_id.map(|_| InteractiveKind::Link),
         centered: true,
+        image_id: None,
     }
 }
 
@@ -131,6 +132,7 @@ fn blank() -> VisualLine {
         href: None,
         kind: None,
         centered: false,
+        image_id: None,
     }
 }
 

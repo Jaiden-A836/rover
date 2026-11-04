@@ -698,11 +698,51 @@ fn draw_page(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let selected_line = targets.get(selected).map(|target| target.line);
     app.hits.content = Some(area);
     let visible = area.height as usize;
-    for row in 0..visible {
+    let mut row = 0;
+    while row < visible {
         let index = scroll + row;
         let Some(line) = lines.get(index) else {
             break;
         };
+        if let Some(src) = line.image_id.clone() {
+            let (start, end) = image_span(&lines, index);
+            let mut span = 1;
+            while index + span < end && row + span < visible {
+                span += 1;
+            }
+            let rect = Rect {
+                x: area.x,
+                y: area.y + row as u16,
+                width: area.width,
+                height: span as u16,
+            };
+            let fully_visible = scroll <= start && scroll + visible >= end;
+            let ready = match app.images.get(&src) {
+                Some(crate::media::ImageSlot::Ready(image)) => Some(image.clone()),
+                _ => None,
+            };
+            let painted = fully_visible
+                && ready
+                    .as_ref()
+                    .is_some_and(|image| app.graphics.paint(frame, rect, &src, image));
+            if !painted {
+                for offset in 0..span {
+                    let line_rect = Rect {
+                        x: rect.x,
+                        y: rect.y + offset as u16,
+                        width: rect.width,
+                        height: 1,
+                    };
+                    let text = lines
+                        .get(index + offset)
+                        .cloned()
+                        .unwrap_or_else(|| line.clone());
+                    frame.render_widget(render_line(&text, false, false, theme), line_rect);
+                }
+            }
+            row += span;
+            continue;
+        }
         let rect = Rect {
             x: area.x,
             y: area.y + row as u16,
@@ -722,7 +762,28 @@ fn draw_page(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
                     .unwrap_or(crate::interaction::InteractiveKind::Link),
             });
         }
+        row += 1;
     }
+}
+
+fn image_span(lines: &[crate::content::VisualLine], index: usize) -> (usize, usize) {
+    let Some(id) = lines.get(index).and_then(|line| line.image_id.clone()) else {
+        return (index, index.saturating_add(1));
+    };
+    let mut start = index;
+    while start > 0
+        && lines
+            .get(start - 1)
+            .and_then(|line| line.image_id.as_deref())
+            == Some(id.as_str())
+    {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while lines.get(end).and_then(|line| line.image_id.as_deref()) == Some(id.as_str()) {
+        end += 1;
+    }
+    (start, end)
 }
 
 fn paint_wallpaper(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -945,9 +1006,16 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     };
     let message = app.error.clone().unwrap_or_else(|| app.status.clone());
     let presentation = match app.presentation {
-        Presentation::Document => "Text",
-        Presentation::Screenshot => "Picture",
-        Presentation::Native => "Window",
+        Presentation::Document => {
+            let graphics = app.graphics.label();
+            if graphics == "text" || !app.graphics.draws_pixels() {
+                "Page".to_string()
+            } else {
+                format!("Page {graphics}")
+            }
+        }
+        Presentation::Screenshot => "Picture".to_string(),
+        Presentation::Native => "Window".to_string(),
     };
     let state_label = format!(" {state}  ");
     let mode_label = format!("{presentation} ");
@@ -1325,6 +1393,7 @@ mod tests {
             href: Some("rover://location".to_string()),
             kind: Some(crate::interaction::InteractiveKind::Link),
             centered: true,
+            image_id: None,
         };
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
         render_line(&line, false, false, &theme()).render(buf.area, &mut buf);

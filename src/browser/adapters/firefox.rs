@@ -11,7 +11,9 @@ use crate::browser::protocols::bidi;
 use crate::browser::protocols::ws::WsClient;
 use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
 use crate::content::PageContent;
-use crate::content::extract::{extraction_script, parse_extraction};
+use crate::content::extract::{
+    ImagePayload, extraction_script, image_script, parse_extraction, parse_image_payload,
+};
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::{
@@ -280,6 +282,27 @@ impl BrowserAdapter for FirefoxAdapter {
     async fn screenshot(&mut self, target: &str) -> Result<Vec<u8>, RoverError> {
         self.require_context(target)?;
         bidi::screenshot(self.client()?, target).await
+    }
+
+    async fn read_image(
+        &mut self,
+        target: &str,
+        id: &str,
+        src: &str,
+    ) -> Result<Vec<u8>, RoverError> {
+        self.require_context(target)?;
+        if let Some(bytes) = crate::media::data_url_bytes(src) {
+            return Ok(bytes);
+        }
+        let text = bidi::evaluate(self.client()?, target, &image_script(id)).await?;
+        match parse_image_payload(&text)? {
+            ImagePayload::Bytes(bytes) => Ok(bytes),
+            ImagePayload::Pending => Err(RoverError::InvalidInput("image is still loading".into())),
+            ImagePayload::Tainted { .. } => Err(RoverError::Protocol(
+                "this image is on another site and Firefox would not expose its pixels".into(),
+            )),
+            ImagePayload::Error(message) => Err(RoverError::Protocol(message)),
+        }
     }
 
     async fn set_download_dir(&mut self, _path: &Path) -> Result<(), RoverError> {

@@ -15,6 +15,7 @@ pub mod history;
 pub mod import_export;
 pub mod input;
 pub mod interaction;
+pub mod media;
 pub mod navigation;
 pub mod security;
 pub mod settings;

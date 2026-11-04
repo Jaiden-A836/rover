@@ -13,7 +13,9 @@ use crate::browser::protocols::http;
 use crate::browser::protocols::ws::WsClient;
 use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
 use crate::content::PageContent;
-use crate::content::extract::{extraction_script, parse_extraction};
+use crate::content::extract::{
+    ImagePayload, extraction_script, image_script, parse_extraction, parse_image_payload,
+};
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::{
@@ -332,6 +334,31 @@ impl BrowserAdapter for ChromiumAdapter {
         cdp::screenshot_png(&result)
     }
 
+    async fn read_image(
+        &mut self,
+        target: &str,
+        id: &str,
+        src: &str,
+    ) -> Result<Vec<u8>, RoverError> {
+        if let Some(bytes) = crate::media::data_url_bytes(src) {
+            return Ok(bytes);
+        }
+        let text = cdp::evaluate(self.page_mut(target)?, &image_script(id)).await?;
+        match parse_image_payload(&text)? {
+            ImagePayload::Bytes(bytes) => Ok(bytes),
+            ImagePayload::Pending => Err(RoverError::InvalidInput("image is still loading".into())),
+            ImagePayload::Error(message) => Err(RoverError::Protocol(message)),
+            ImagePayload::Tainted { src: page_src } => {
+                let url = if page_src.is_empty() {
+                    src
+                } else {
+                    page_src.as_str()
+                };
+                cdp::load_resource(self.page_mut(target)?, url).await
+            }
+        }
+    }
+
     async fn set_download_dir(&mut self, path: &Path) -> Result<(), RoverError> {
         self.download_dir = path.to_path_buf();
         if self.browser.is_none() {
@@ -482,4 +509,84 @@ async fn browser_socket(port: u16) -> Result<(String, String), RoverError> {
     Err(last_error.unwrap_or_else(|| {
         RoverError::Connection("the browser did not open a control endpoint".into())
     }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::browser::types::{BrowserFamily, BrowserSource};
+    use crate::content::Block;
+    use crate::media;
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn chrome_extracts_and_decodes_an_inline_png() {
+        let executable =
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        if !executable.exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("rover-image-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(12, 8, image::Rgba([20, 40, 200, 255]))
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .unwrap();
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+        let html = format!(
+            "<html><body><p>Before</p><img alt=\"Swatch\" src=\"data:image/png;base64,{encoded}\"><p>After</p></body></html>"
+        );
+        let page_path = root.join("page.html");
+        fs::write(&page_path, html).unwrap();
+        let url = format!("file://{}", page_path.display());
+        let mut adapter = ChromiumAdapter::new(BrowserRecord {
+            id: "chrome".into(),
+            name: "Chrome".into(),
+            family: BrowserFamily::Chromium,
+            executable,
+            profile_dir: None,
+            extra_args: Vec::new(),
+            source: BrowserSource::Manual,
+        });
+        let launched = adapter
+            .launch(LaunchRequest {
+                profile_dir: root.join("profile"),
+                headless: true,
+                download_dir: root.join("downloads"),
+                extra_args: Vec::new(),
+                private_session: true,
+                block_third_party_cookies: false,
+            })
+            .await;
+        if let Err(err) = launched {
+            let _ = adapter.disconnect().await;
+            let _ = fs::remove_dir_all(&root);
+            panic!("chrome did not launch: {err}");
+        }
+        let outcome = async {
+            let tab = adapter.create_tab(Some(&url)).await?;
+            let content = adapter.page_content(&tab.target_id).await?;
+            let image = content.blocks.iter().find_map(|block| match block {
+                Block::Image { id, src, alt, .. } => Some((id.clone(), src.clone(), alt.clone())),
+                _ => None,
+            });
+            let Some((id, src, alt)) = image else {
+                return Err(RoverError::Protocol(format!(
+                    "no image in {:?}",
+                    content.blocks
+                )));
+            };
+            assert_eq!(alt, "Swatch");
+            let bytes = adapter.read_image(&tab.target_id, &id, &src).await?;
+            let decoded = media::decode(&bytes).map_err(RoverError::Protocol)?;
+            assert_eq!(decoded.width(), 12);
+            assert_eq!(decoded.height(), 8);
+            Ok::<(), RoverError>(())
+        }
+        .await;
+        let _ = adapter.disconnect().await;
+        let _ = fs::remove_dir_all(&root);
+        outcome.expect("chrome image round trip");
+    }
 }

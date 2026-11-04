@@ -13,7 +13,7 @@ pub fn extraction_script() -> &'static str {
   try {
     var MAX_BLOCKS = 300;
     var MAX_TEXT = 500;
-    var skip = { SCRIPT:1, STYLE:1, NOSCRIPT:1, SVG:1, CANVAS:1, TEMPLATE:1, HEAD:1 };
+    var skip = { SCRIPT:1, STYLE:1, NOSCRIPT:1, CANVAS:1, TEMPLATE:1, HEAD:1 };
     var blocks = [];
     function clip(value) {
       var text = String(value || "").replace(/\s+/g, " ").trim();
@@ -36,17 +36,46 @@ pub fn extraction_script() -> &'static str {
       if (!href) return;
       push({ type: "link", text: clip(anchor.innerText) || href, href: href, id: ensureId(anchor) });
     }
+    function pushImage(el, caption) {
+      if (!el || el.tagName !== "IMG") return;
+      var w = el.naturalWidth || 0;
+      var h = el.naturalHeight || 0;
+      if (w && h && w <= 2 && h <= 2) return;
+      var src = el.currentSrc || el.src || "";
+      if (!src) return;
+      var id = ensureId(el);
+      if (src.length > 2000) src = "rover-image:" + id;
+      push({ type: "image", alt: clip(el.alt || ""), src: src, id: id, width: w, height: h, caption: caption || "" });
+    }
     function walk(el) {
       if (!el || el.nodeType !== 1 || blocks.length >= MAX_BLOCKS) return;
       var tag = el.tagName;
       if (skip[tag] || el.hidden) return;
       if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return;
+      if (tag === "FIGURE") {
+        var figureImage = el.querySelector("img");
+        var captionEl = el.querySelector("figcaption");
+        if (figureImage) pushImage(figureImage, captionEl ? clip(captionEl.innerText) : "");
+        return;
+      }
+      if (tag === "SVG") {
+        var box = el.getBoundingClientRect();
+        var svgId = ensureId(el);
+        var svgW = Math.round(box.width) || 0;
+        var svgH = Math.round(box.height) || 0;
+        if (svgW > 2 && svgH > 2) {
+          push({ type: "image", alt: clip(el.getAttribute("aria-label") || ""), src: "rover-svg:" + svgId, id: svgId, width: svgW, height: svgH, caption: "" });
+        }
+        return;
+      }
       if (/^H[1-6]$/.test(tag)) {
+        el.querySelectorAll("img").forEach(function(img) { pushImage(img, ""); });
         push({ type: "heading", level: Number(tag.substring(1)), text: clip(el.innerText) });
         el.querySelectorAll("a[href]").forEach(linkOf);
         return;
       }
       if (tag === "P" || tag === "BLOCKQUOTE") {
+        el.querySelectorAll("img").forEach(function(img) { pushImage(img, ""); });
         var paragraph = clip(el.innerText);
         if (paragraph) push({ type: "paragraph", text: paragraph });
         el.querySelectorAll("a[href]").forEach(linkOf);
@@ -57,11 +86,12 @@ pub fn extraction_script() -> &'static str {
         return;
       }
       if (tag === "A" && el.href) {
+        el.querySelectorAll("img").forEach(function(img) { pushImage(img, ""); });
         linkOf(el);
         return;
       }
       if (tag === "IMG") {
-        push({ type: "image", alt: clip(el.alt || ""), src: el.currentSrc || el.src || "" });
+        pushImage(el, "");
         return;
       }
       if (tag === "UL" || tag === "OL") {
@@ -184,9 +214,24 @@ fn sanitize_block(block: Block) -> Block {
                 })
                 .collect(),
         },
-        Block::Image { alt, src } => Block::Image {
+        Block::Image {
+            alt,
+            src,
+            id,
+            width,
+            height,
+            caption,
+        } => Block::Image {
             alt: limit(&sanitize_terminal_text(&alt)),
             src: sanitize_terminal_text(&src),
+            id: if id.is_empty() {
+                String::new()
+            } else {
+                safe_id(&id)
+            },
+            width: width.min(20_000),
+            height: height.min(20_000),
+            caption: limit(&sanitize_terminal_text(&caption)),
         },
         Block::Code { text } => Block::Code {
             text: sanitize_terminal_text(&text).chars().take(2_000).collect(),
@@ -218,6 +263,103 @@ fn sanitize_block(block: Block) -> Block {
 
 fn limit(text: &str) -> String {
     text.chars().take(MAX_TEXT_LEN).collect()
+}
+
+/// Bytes the page returned for one image element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImagePayload {
+    /// Encoded image bytes, or SVG text.
+    Bytes(Vec<u8>),
+    /// The element exists but has not finished loading.
+    Pending,
+    /// The canvas was tainted. `src` is the URL the browser displayed.
+    Tainted { src: String },
+    /// The page could not produce pixels.
+    Error(String),
+}
+
+/// Script that rasterizes one image element already marked by extraction.
+pub fn image_script(id: &str) -> String {
+    let id = safe_id(id);
+    format!(
+        r#"(function() {{
+  var el = document.querySelector('[data-rover-id="{id}"]');
+  if (!el) return JSON.stringify({{ kind: "error", message: "missing" }});
+  if (el.tagName === "SVG") {{
+    var xml = new XMLSerializer().serializeToString(el);
+    if (xml.length > 200000) return JSON.stringify({{ kind: "error", message: "svg is too large" }});
+    return JSON.stringify({{ kind: "svg", data: xml }});
+  }}
+  var img = el.tagName === "IMG" ? el : null;
+  if (!img) return JSON.stringify({{ kind: "error", message: "not an image" }});
+  if (!img.complete || !img.naturalWidth) return JSON.stringify({{ kind: "pending" }});
+  var max = 640;
+  var scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+  var w = Math.max(1, Math.round(img.naturalWidth * scale));
+  var h = Math.max(1, Math.round(img.naturalHeight * scale));
+  var canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  try {{
+    canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+    var url = canvas.toDataURL("image/png");
+    var comma = url.indexOf(",");
+    return JSON.stringify({{ kind: "png", data: comma >= 0 ? url.slice(comma + 1) : "" }});
+  }} catch (e) {{
+    return JSON.stringify({{ kind: "tainted", src: img.currentSrc || img.src || "" }});
+  }}
+}})()"#
+    )
+}
+
+/// Parse the JSON text returned by [`image_script`].
+pub fn parse_image_payload(json_text: &str) -> Result<ImagePayload, RoverError> {
+    let value: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|err| RoverError::Protocol(format!("image data was not readable: {err}")))?;
+    let kind = value
+        .get("kind")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    match kind {
+        "pending" => Ok(ImagePayload::Pending),
+        "tainted" => Ok(ImagePayload::Tainted {
+            src: value
+                .get("src")
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "png" => {
+            let data = value
+                .get("data")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                .map_err(|_| RoverError::Protocol("image pixels were not valid base64".into()))?;
+            if bytes.len() > crate::media::MAX_BYTES {
+                return Err(RoverError::Protocol("the image is too large".into()));
+            }
+            Ok(ImagePayload::Bytes(bytes))
+        }
+        "svg" => {
+            let data = value
+                .get("data")
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .to_string();
+            if data.len() > crate::media::MAX_BYTES {
+                return Err(RoverError::Protocol("the svg is too large".into()));
+            }
+            Ok(ImagePayload::Bytes(data.into_bytes()))
+        }
+        _ => Ok(ImagePayload::Error(
+            value
+                .get("message")
+                .and_then(|item| item.as_str())
+                .unwrap_or("the image could not be read")
+                .to_string(),
+        )),
+    }
 }
 
 fn safe_id(id: &str) -> String {
@@ -252,5 +394,34 @@ mod tests {
         let page = parse_extraction(json).unwrap();
         assert_eq!(page.title, "Hi");
         assert!(matches!(page.blocks[2], Block::Field { ref value, .. } if value.is_empty()));
+    }
+
+    #[test]
+    fn parses_image_metadata_and_a_png_payload() {
+        let json = r#"{"title":"","url":"https://example.com","blocks":[{"type":"image","alt":"Cat","src":"https://example.com/cat.png","id":"img1","width":32,"height":16,"caption":"A cat"}]}"#;
+        let page = parse_extraction(json).unwrap();
+        match &page.blocks[0] {
+            Block::Image {
+                alt,
+                width,
+                height,
+                caption,
+                id,
+                ..
+            } => {
+                assert_eq!(alt, "Cat");
+                assert_eq!((*width, *height), (32, 16));
+                assert_eq!(caption, "A cat");
+                assert_eq!(id, "img1");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let png = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"png");
+        let payload = parse_image_payload(&format!(r#"{{"kind":"png","data":"{png}"}}"#)).unwrap();
+        assert_eq!(payload, ImagePayload::Bytes(b"png".to_vec()));
+        assert_eq!(
+            parse_image_payload(r#"{"kind":"pending"}"#).unwrap(),
+            ImagePayload::Pending
+        );
     }
 }

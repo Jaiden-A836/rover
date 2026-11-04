@@ -27,8 +27,27 @@ pub enum Block {
     List { ordered: bool, items: Vec<String> },
     /// A table reduced to text cells.
     Table { rows: Vec<Vec<String>> },
-    /// An image that could not be drawn inline.
-    Image { alt: String, src: String },
+    /// An image in document order.
+    ///
+    /// Pixel data is loaded separately. `src` is the cache key.
+    Image {
+        /// Alternative text.
+        alt: String,
+        /// URL, data URL, or `rover-image:` / `rover-svg:` key.
+        src: String,
+        /// DOM id used to ask the browser for pixels.
+        #[serde(default)]
+        id: String,
+        /// Intrinsic width in pixels. Zero when the browser has not loaded it.
+        #[serde(default)]
+        width: u32,
+        /// Intrinsic height in pixels.
+        #[serde(default)]
+        height: u32,
+        /// Caption from a parent figure, when one exists.
+        #[serde(default)]
+        caption: String,
+    },
     /// Preformatted text.
     Code { text: String },
     /// A form field.
@@ -130,6 +149,8 @@ pub struct VisualLine {
     pub kind: Option<InteractiveKind>,
     /// Center this row in the content width. The text itself is not space-padded.
     pub centered: bool,
+    /// Cache key when this row belongs to an image.
+    pub image_id: Option<String>,
 }
 
 /// Paint hint for a visual row.

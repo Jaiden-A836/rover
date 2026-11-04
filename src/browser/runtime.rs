@@ -9,8 +9,12 @@ use crate::content::PageContent;
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::Interaction;
+use crate::media;
+use image::DynamicImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -86,6 +90,13 @@ pub enum EngineCommand {
         /// Rover tab id.
         tab: String,
     },
+    /// Load images referenced by the current page.
+    FetchImages {
+        /// Rover tab id.
+        tab: String,
+        /// Element id and cache key, in document order.
+        images: Vec<(String, String)>,
+    },
     /// Update the download directory.
     SetDownloadDir {
         /// Directory.
@@ -145,6 +156,15 @@ pub enum EngineEvent {
         tab: String,
         /// PNG bytes.
         png: Vec<u8>,
+    },
+    /// Pixels for one extracted image.
+    ImageReady {
+        /// Cache key from the extracted page.
+        src: String,
+        /// Decoded bitmap.
+        image: Option<Arc<DynamicImage>>,
+        /// Why pixels are unavailable.
+        error: Option<String>,
     },
     /// Download progress.
     Download {
@@ -342,6 +362,20 @@ async fn dispatch(
             let png = adapter.screenshot(&target).await?;
             let _ = events.send(EngineEvent::Screenshot { tab, png });
         }
+        EngineCommand::FetchImages { tab, images } => {
+            let target = target_of(tabs, &tab)?;
+            for (id, src) in images {
+                let event = match read_one(adapter, &target, &id, &src).await {
+                    Ok(bytes) => decode_ready(src, bytes).await,
+                    Err(err) => EngineEvent::ImageReady {
+                        src,
+                        image: None,
+                        error: Some(err.to_string()),
+                    },
+                };
+                let _ = events.send(event);
+            }
+        }
         EngineCommand::SetDownloadDir { path } => {
             if adapter.capabilities().downloads {
                 adapter.set_download_dir(&path).await?;
@@ -358,6 +392,42 @@ async fn dispatch(
         EngineCommand::Launch { .. } | EngineCommand::Health | EngineCommand::Shutdown => {}
     }
     Ok(())
+}
+
+async fn read_one(
+    adapter: &mut dyn crate::browser::adapter::BrowserAdapter,
+    target: &str,
+    id: &str,
+    src: &str,
+) -> Result<Vec<u8>, RoverError> {
+    match adapter.read_image(target, id, src).await {
+        Err(err) if err.to_string().contains("still loading") => {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            adapter.read_image(target, id, src).await
+        }
+        other => other,
+    }
+}
+
+async fn decode_ready(src: String, bytes: Vec<u8>) -> EngineEvent {
+    let decoded = tokio::task::spawn_blocking(move || media::decode(&bytes)).await;
+    match decoded {
+        Ok(Ok(image)) => EngineEvent::ImageReady {
+            src,
+            image: Some(Arc::new(image)),
+            error: None,
+        },
+        Ok(Err(err)) => EngineEvent::ImageReady {
+            src,
+            image: None,
+            error: Some(err),
+        },
+        Err(_) => EngineEvent::ImageReady {
+            src,
+            image: None,
+            error: Some("image decoding stopped".into()),
+        },
+    }
 }
 
 async fn publish_page(

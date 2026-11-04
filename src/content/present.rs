@@ -73,21 +73,46 @@ pub fn layout(content: &PageContent, width: usize, density: Density) -> Vec<Visu
                     push_wrapped(&mut lines, &text, width, LineStyle::Body, None, None, None);
                 }
             }
-            Block::Image { alt, src } => {
+            Block::Image {
+                alt,
+                src,
+                width: px_w,
+                height: px_h,
+                caption,
+                ..
+            } => {
+                let (cols, rows) = crate::media::fit_cells(*px_w, *px_h, width);
                 let label = if alt.is_empty() {
-                    format!("[image] {src}")
+                    "▢ image".to_string()
                 } else {
-                    format!("[image] {alt}")
+                    format!("▢ {alt}")
                 };
-                push_wrapped(
-                    &mut lines,
-                    &label,
-                    width,
-                    LineStyle::Muted,
-                    None,
-                    None,
-                    None,
-                );
+                for row in 0..rows {
+                    lines.push(VisualLine {
+                        text: if row == 0 {
+                            format!("{label}  {cols}×{rows}")
+                        } else {
+                            String::new()
+                        },
+                        style: LineStyle::Muted,
+                        element_id: None,
+                        href: None,
+                        kind: None,
+                        centered: false,
+                        image_id: Some(src.clone()),
+                    });
+                }
+                if !caption.is_empty() {
+                    push_wrapped(
+                        &mut lines,
+                        caption,
+                        width,
+                        LineStyle::Muted,
+                        None,
+                        None,
+                        None,
+                    );
+                }
             }
             Block::Code { text } => {
                 for line in text.lines() {
@@ -145,6 +170,7 @@ pub fn layout(content: &PageContent, width: usize, density: Density) -> Vec<Visu
             href: None,
             kind: None,
             centered: false,
+            image_id: None,
         });
     }
     lines
@@ -220,6 +246,7 @@ fn blank() -> VisualLine {
         href: None,
         kind: None,
         centered: false,
+        image_id: None,
     }
 }
 
@@ -241,6 +268,7 @@ fn push_wrapped(
             href,
             kind,
             centered: false,
+            image_id: None,
         });
         return;
     }
@@ -255,6 +283,7 @@ fn push_wrapped(
             href: if first { href.clone() } else { None },
             kind: if first { kind } else { None },
             centered: false,
+            image_id: None,
         });
         first = false;
         if next.is_empty() {
@@ -321,5 +350,42 @@ mod tests {
         let links = interactive(&lines);
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].element_id, "r1");
+    }
+
+    #[test]
+    fn places_an_image_between_paragraphs_and_keeps_its_caption() {
+        let page = PageContent {
+            title: "T".into(),
+            url: "https://example.com".into(),
+            blocks: vec![
+                Block::Paragraph {
+                    text: "Before".into(),
+                },
+                Block::Image {
+                    alt: "Diagram".into(),
+                    src: "https://example.com/diagram.png".into(),
+                    id: "img1".into(),
+                    width: 400,
+                    height: 200,
+                    caption: "Figure 1".into(),
+                },
+                Block::Paragraph {
+                    text: "After".into(),
+                },
+            ],
+            error: None,
+        };
+        let lines = layout(&page, 40, Density::Compact);
+        let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+        let before = texts.iter().position(|text| *text == "Before").unwrap();
+        let after = texts.iter().position(|text| *text == "After").unwrap();
+        let caption = texts.iter().position(|text| *text == "Figure 1").unwrap();
+        assert!(before < caption && caption < after);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.image_id.as_deref() == Some("https://example.com/diagram.png"))
+        );
+        assert!(lines.iter().any(|line| line.text.contains("Diagram")));
     }
 }

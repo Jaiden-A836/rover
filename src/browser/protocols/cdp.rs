@@ -150,3 +150,97 @@ pub fn download_update(event: &Value) -> Option<DownloadUpdate> {
         _ => None,
     }
 }
+
+/// Download an image through the browser network stack.
+///
+/// This is used when a canvas read fails because the image is cross-origin.
+/// The bytes stay in Rover. They are not sent anywhere else.
+pub async fn load_resource(page: &WsClient, url: &str) -> Result<Vec<u8>, RoverError> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(RoverError::Navigation(
+            "Rover will not download that image URL".into(),
+        ));
+    }
+    let tree = page
+        .call("Page.getFrameTree", json!({}), Duration::from_secs(5))
+        .await?;
+    let frame_id = tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RoverError::Protocol("the page frame was not available".into()))?;
+    let loaded = page
+        .call(
+            "Network.loadNetworkResource",
+            json!({
+                "frameId": frame_id,
+                "url": url,
+                "options": { "disableCache": false, "includeCredentials": true }
+            }),
+            Duration::from_secs(15),
+        )
+        .await?;
+    let resource = loaded.get("resource").unwrap_or(&loaded);
+    if !resource
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let status = resource
+            .get("httpStatusCode")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Err(RoverError::Protocol(format!(
+            "the image download failed ({status})"
+        )));
+    }
+    let handle = resource
+        .get("stream")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RoverError::Protocol("the image stream was missing".into()))?;
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = page
+            .call(
+                "IO.read",
+                json!({ "handle": handle, "size": 65536 }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        let data = chunk
+            .get("data")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if chunk
+            .get("base64Encoded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                .map_err(|_| RoverError::Protocol("image stream was not valid base64".into()))?;
+            bytes.extend(decoded);
+        } else {
+            bytes.extend(data.as_bytes());
+        }
+        if bytes.len() > crate::media::MAX_BYTES {
+            let _ = page
+                .call(
+                    "IO.close",
+                    json!({ "handle": handle }),
+                    Duration::from_secs(2),
+                )
+                .await;
+            return Err(RoverError::Protocol("the image is too large".into()));
+        }
+        if chunk.get("eof").and_then(Value::as_bool).unwrap_or(false) {
+            break;
+        }
+    }
+    let _ = page
+        .call(
+            "IO.close",
+            json!({ "handle": handle }),
+            Duration::from_secs(2),
+        )
+        .await;
+    Ok(bytes)
+}

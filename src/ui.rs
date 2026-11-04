@@ -1,5 +1,6 @@
 //! Terminal interface.
 
+pub(crate) mod graphics;
 mod home;
 mod metrics;
 mod theme;

@@ -381,9 +381,9 @@ impl BrowserAdapter for ChromiumAdapter {
                     "windowId": window_id,
                     "bounds": {
                         "windowState": "normal",
-                        "left": 40,
+                        "left": 720,
                         "top": 40,
-                        "width": 1280,
+                        "width": 1100,
                         "height": 840
                     }
                 }),

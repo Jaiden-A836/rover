@@ -156,7 +156,9 @@ pub fn chromium_args(
     if headless {
         args.push("--headless=new".into());
     } else {
-        args.push("--window-size=1280,800".into());
+        // The page window sits beside the terminal. The terminal keeps the chrome.
+        args.push("--window-size=1100,840".into());
+        args.push("--window-position=720,40".into());
     }
     args.extend(extra);
     (args, rejected)

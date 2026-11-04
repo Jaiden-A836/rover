@@ -33,6 +33,7 @@ impl Graphics {
     }
 
     /// Half-block rendering without querying the terminal.
+    #[cfg(test)]
     pub fn halfblocks() -> Self {
         Self {
             picker: Some(Picker::halfblocks()),
@@ -49,9 +50,13 @@ impl Graphics {
         if !color || !std::io::stdout().is_terminal() {
             return Self::text();
         }
+        // Half-blocks and a false protocol match turn the terminal into colored
+        // noise. Only a protocol the terminal actually answered for is used.
         match Picker::from_query_stdio() {
-            Ok(picker) => Self::from_picker(picker),
-            Err(_) => Self::halfblocks(),
+            Ok(picker) if !matches!(picker.protocol_type(), ProtocolType::Halfblocks) => {
+                Self::from_picker(picker)
+            }
+            _ => Self::text(),
         }
     }
 

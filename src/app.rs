@@ -36,7 +36,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
-use std::io::{self, Stdout};
+use std::io::{self, IsTerminal, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -508,16 +508,12 @@ impl App {
         let mut terminal = setup_terminal()?;
         let _guard = TerminalGuard;
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
-        if self.graphics.draws_pixels() {
-            self.presentation = Presentation::Screenshot;
-        }
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
             self.set_window_title();
             let loading = self.is_loading();
-            let visual = matches!(self.presentation, Presentation::Screenshot);
-            let wait = if matches!(self.mode, Mode::Prompt(_)) || loading || visual {
+            let wait = if matches!(self.mode, Mode::Prompt(_)) || loading {
                 Duration::from_millis(500)
             } else {
                 Duration::from_secs(2)
@@ -537,9 +533,6 @@ impl App {
                     self.tick = self.tick.wrapping_add(1);
                     if self.connected && (!loading || self.tick % 16 == 0) {
                         self.send(EngineCommand::Health);
-                    }
-                    if visual && matches!(self.mode, Mode::Browse | Mode::Prompt(_)) {
-                        self.request_frame();
                     }
                 }
             }
@@ -1071,8 +1064,9 @@ impl App {
             .unwrap_or_else(|| self.store.download_dir());
         let request = LaunchRequest {
             profile_dir: profile,
-            headless: !matches!(self.presentation, Presentation::Native)
-                && self.settings.browser.headless,
+            // A real terminal gets the browser window beside it. Headless is for
+            // a session with no display.
+            headless: self.settings.browser.headless && !std::io::stdout().is_terminal(),
             download_dir: download,
             extra_args: browser.extra_args.clone(),
             private_session: self.settings.privacy.private_session,
@@ -1349,27 +1343,18 @@ impl App {
     }
 
     fn cycle_presentation(&mut self) {
-        let previous = self.presentation;
-        self.presentation = match self.presentation {
-            Presentation::Document => Presentation::Screenshot,
-            Presentation::Screenshot => Presentation::Native,
-            Presentation::Native => Presentation::Document,
+        self.presentation = Presentation::Native;
+        let Some(tab) = self.tabs.current() else {
+            self.status = "Open a page and the browser window will sit beside the terminal.".into();
+            return;
         };
-        let was_native = matches!(previous, Presentation::Native);
-        let now_native = matches!(self.presentation, Presentation::Native);
-        if was_native != now_native {
-            self.reopen_url = self.tabs.current().map(|tab| tab.url.clone());
-            self.launch_selected();
+        if tab.is_local() {
+            self.status = "Open a page and the browser window will sit beside the terminal.".into();
+            return;
         }
-        if matches!(self.presentation, Presentation::Screenshot) {
-            self.frame_pending = false;
-            self.request_frame();
-        }
-        self.status = match self.presentation {
-            Presentation::Document => "Showing extracted text.".into(),
-            Presentation::Screenshot => "Showing the rendered page.".into(),
-            Presentation::Native => "Opening the browser window.".into(),
-        };
+        let id = tab.id.clone();
+        self.send(EngineCommand::ShowWindow { tab: id });
+        self.status = "Page window brought forward. This terminal still controls it.".into();
     }
 
     fn copy_selection(&mut self) {
@@ -1813,11 +1798,7 @@ impl App {
         let _ = self.store.save_session(&self.tabs.session_snapshot());
         self.request_images(&id, &content);
         self.page_cache.insert(state.url.clone(), content);
-        if matches!(self.presentation, Presentation::Screenshot) {
-            self.frame_pending = false;
-            self.request_frame();
-        }
-        if matches!(self.presentation, Presentation::Native) {
+        if !state.url.starts_with("rover://") && state.url != "about:blank" {
             self.send(EngineCommand::ShowWindow { tab: id });
         }
         if let Some(error) = state.error {

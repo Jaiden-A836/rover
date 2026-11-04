@@ -170,7 +170,7 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
             "Bookmarks / history / downloads",
         ),
         ("s / o", "Settings / browsers"),
-        ("f2", "Bring the page window forward"),
+        ("f2", "Switch the terminal page note"),
         ("y", "Copy the selection"),
         ("?  f1", "Help"),
         ("q", "Quit"),

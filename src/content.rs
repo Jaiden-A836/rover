@@ -87,11 +87,8 @@ impl PageContent {
 
     /// The local page shown before a site is opened.
     pub fn welcome(browser_count: usize) -> Self {
-        let status = if browser_count == 0 {
-            "No supported browser was found. Press o to add a browser executable."
-        } else {
-            "A supported browser is available. Enter a URL or a search."
-        };
+        let _installed = browser_count;
+        let status = "Enter a URL or a search. The page opens in Rover's window.";
         Self {
             title: "Rover".into(),
             url: "rover://welcome".into(),
@@ -101,7 +98,7 @@ impl PageContent {
                     text: "Rover".into(),
                 },
                 Block::Paragraph {
-                    text: "A terminal browser. Rover draws this interface. The browser you choose loads the web.".into(),
+                    text: "A terminal browser. Rover draws this interface and renders websites in its own window.".into(),
                 },
                 Block::Paragraph {
                     text: status.into(),

@@ -871,7 +871,7 @@ fn draw_native(frame: &mut Frame, area: Rect, theme: &Theme) {
     fill(frame, area, theme.bg);
     frame.render_widget(
         Paragraph::new(
-            "The website is open in the browser window.\nRover still controls the address bar, tabs, and bookmarks.",
+            "The website is rendered in Rover's window.\nThis terminal still controls the address bar, tabs, and bookmarks.",
         ),
         area,
     );
@@ -1174,6 +1174,7 @@ fn setting_section(key: SettingKey) -> &'static str {
         | SettingKey::SearchTemplate
         | SettingKey::Homepage
         | SettingKey::Startup
+        | SettingKey::RenderEngine
         | SettingKey::DefaultBrowser => "General",
         SettingKey::Theme | SettingKey::Density | SettingKey::Sidebar => "Appearance",
         SettingKey::HomeLayout
@@ -1214,7 +1215,11 @@ fn browser_view(app: &App) -> Vec<String> {
         ));
     }
     lines.push(String::new());
-    lines.push("Click selects. Click again connects. a adds a path. p sets a profile.".into());
+    lines.push(
+        "Rendering uses the embedded engine in Settings. Installed browsers are not embedded."
+            .into(),
+    );
+    lines.push("Click selects a row. a adds a path. p sets a profile directory.".into());
     if app.connected {
         lines.push("Capabilities of the connected browser:".into());
         for (name, enabled) in app.capabilities.entries() {

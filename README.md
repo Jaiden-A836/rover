@@ -1,33 +1,29 @@
 # Rover
 
-Rover is a lightweight terminal browser. It draws the interface. The browser you already trust loads the web.
+Rover is a terminal browser. The terminal draws the address bar, tabs, and settings. Websites render in a native window that Rover owns.
 
-Rover does not ship a rendering engine, a JavaScript engine, or its own TLS stack. It starts a dedicated profile in Brave, Chrome, Chromium, Edge, or Firefox and talks to that browser on a loopback port. You update the browser on your own schedule. Rover does not have to ship an engine update for you to get a browser security fix.
+That window embeds the platform web engine. It does not launch Chrome, Safari, Firefox, Brave, or Edge. Rover does not implement HTML, CSS, or JavaScript itself.
 
 ## Features
 
 - Terminal interface with keyboard and mouse support.
-- Browser choice, discovery, and a manually added executable.
-- Tabs, location bar, search, back, forward, reload, and stop.
-- Text extracted from the live page after the browser has run its scripts.
-- Links, fields, and buttons.
-- Screenshot view and an optional native browser window.
+- Embedded page window using the platform web engine.
+- Tabs, location bar, search, back, forward, reload, and stop, kept in sync with that window.
 - Local bookmarks, history, and download records.
-- Compact settings.
+- Compact settings, including the rendering engine id.
 - One-file export and import of Rover's own data.
 
 Rover does not include a password manager, an account system, telemetry, ads, or an extension store.
 
 ## Use Rover
 
-1. Install a browser you want Rover to launch: Brave, Google Chrome, Chromium, Microsoft Edge, or Firefox.
-2. From this repository, build the program:
+1. From this repository, build the program:
 
 ```bash
 cargo build --release
 ```
 
-3. See which browsers Rover can find:
+2. See which installed browsers Rover can discover. Discovery does not embed those browsers:
 
 ```bash
 ./target/release/rover --list-browsers
@@ -35,15 +31,17 @@ cargo build --release
 
 Each line is `id`, family, name, and executable path.
 
-4. Start Rover:
+3. Start Rover:
 
 ```bash
 ./target/release/rover
 ```
 
-Choose a listed id or name with `--browser brave` (or `google-chrome`, `firefox`, and so on). A data directory override is `--data-dir /path/to/rover-data`.
+A data directory override is `--data-dir /path/to/rover-data`.
 
-5. Add a browser that was not discovered. Press `o` to open the browser list, press `a`, and enter the full path to the executable. Examples:
+The rendering engine is chosen in Settings. On macOS the engine is WebKit (`webkit`), using the system WKWebView. On Windows it is WebView2 (`webview2`), which needs the WebView2 runtime. On Linux it is WebKitGTK (`webkitgtk`), which needs WebKitGTK 4.1. Rover only lists an engine it can embed. An installed browser executable is not one of those engines.
+
+4. The browser list still shows discovered executables. Press `o`, then `a`, to record a path. Examples:
 
 ```text
 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser
@@ -51,48 +49,48 @@ Choose a listed id or name with `--browser brave` (or `google-chrome`, `firefox`
 C:\Program Files\Google\Chrome\Application\chrome.exe
 ```
 
-Press Enter on that row to connect. Rover starts a profile it owns under its data directory. It does not attach to a browser you already have open, and it refuses everyday Chrome, Brave, Edge, and Firefox profile folders. Press `p` on a row only when you want a different dedicated profile directory.
+Press `p` on a row only when you want a different dedicated profile directory for the older automation adapters. Enter does not launch that browser as Rover's page window.
 
-6. Open a page. Press `ctrl+l`, type a URL or a search, and press Enter. `j` and `k` move between links and fields. Enter activates the selection. `ctrl+enter` opens a link in a new tab.
+5. Open a page. Press `ctrl+l`, type a URL or a search, and press Enter. The website appears in Rover's window. Back, forward, reload, and tab switches operate on that window. `ctrl+enter` opens a link in a new tab.
 
-7. Press `?` for every shortcut and `q` to quit.
+6. Press `?` for every shortcut and `q` to quit.
 
-`./target/release/rover --check-browser` launches the selected browser, opens a local test page, prints the version, and exits. That checks the connection without staying in the interface.
+`./target/release/rover --check-surface` loads a scripted image inside the embedded engine, then opens `https://example.com/` and prints the document title. `--surface-url` replaces that URL. `--check-browser` still probes a discovered browser through its automation protocol and is separate from the page window.
 
 ## Support
 
-| Target | Status |
-| --- | --- |
-| macOS | Exercised on this project. Brave opened a local page through the Chrome DevTools Protocol. |
-| Linux | Implemented with the usual executable locations and `xdg-open`. Not run here. |
-| Windows | Implemented with per-user and Program Files locations and `taskkill` for the process tree. Not run here. |
-| Brave, Google Chrome, Chromium, Microsoft Edge | One Chromium adapter. Brave was launched and checked. The others use the same protocol and were not launched separately here. |
-| Firefox | WebDriver BiDi adapter, no separate driver. Firefox was not installed here, so this adapter is unverified. |
-| Safari | Listed when it is installed, and not controllable. WebKit does not expose a supported local control protocol for this design. |
+| Target | Embedded engine | Status |
+| --- | --- | --- |
+| macOS | WebKit (WKWebView) | Implemented. No extra install. Safari is not launched. |
+| Windows | WebView2 | Implemented. Requires the WebView2 runtime. Edge is not launched. Not run here. |
+| Linux | WebKitGTK 4.1 | Implemented. Requires WebKitGTK. Firefox is not launched. Not run here. |
 
-A normal terminal is enough. `NO_COLOR` turns colors off. Screenshot previews use Unicode half blocks when the terminal advertises truecolor. Rover does not draw through Kitty or Sixel.
+The page window does not use Kitty, iTerm2, or Sixel. A normal terminal is enough for the controls. `NO_COLOR` turns terminal colors off.
+
+Chromium and Firefox automation adapters remain available to `--check-browser`. They are not the embedded page window. Controlling a browser over CDP or WebDriver does not put its window inside Rover.
 
 ## Architecture
 
-The interface, tabs, bookmarks, history, and settings depend on `BrowserAdapter`. They do not build protocol messages.
-
 ```text
-interface, tabs, bookmarks, history, settings
+terminal interface, tabs, bookmarks, history, settings
                     |
-            BrowserAdapter
-             /          \
-     Chromium adapter   Firefox adapter
-             |                |
-      CDP (loopback)     WebDriver BiDi (loopback)
+                 Rover core
+                    |
+           embedded page window
+                    |
+     WKWebView / WebView2 / WebKitGTK
 ```
 
-Protocol code lives under `src/browser/protocols`. Adding a browser is a new adapter and a registration in `src/browser/factory.rs`. The guide is [docs/adapters.md](docs/adapters.md).
+`src/surface` owns the window and the webview. The engine id is stored in settings. Adding another embedded engine means a new backend behind that module, not launching an installed browser.
+
+The older automation adapters still live under `src/browser`. The guide is [docs/adapters.md](docs/adapters.md).
 
 ## Requirements
 
 - Rust 1.85 or newer.
-- A supported browser installed by you.
-- Firefox, when selected, must be a build whose remote agent accepts a BiDi `session.new` command. Rover does not download GeckoDriver.
+- macOS: system WebKit.
+- Windows: the WebView2 runtime.
+- Linux: WebKitGTK 4.1 and GTK 3.
 
 ## Install
 
@@ -104,10 +102,11 @@ The binary is `target/release/rover`.
 
 ```bash
 cargo run -- --list-browsers
+cargo run -- --check-surface
 cargo run -- --check-browser
 ```
 
-`--check-browser` launches the selected browser headlessly, opens a local test page, prints the browser version, and exits.
+`--check-surface` renders inside Rover's window. `--check-browser` launches the selected browser headlessly, opens a local test page, prints the browser version, and exits.
 
 ## Configuration
 
@@ -143,13 +142,7 @@ The location field accepts a URL or a search. `javascript:` and `vbscript:` are 
 
 The home screen can show the Rover wordmark, a welcome sentence, and a few shortcuts. In Settings, Home screen can be minimal, the wordmark and welcome sentence can be hidden, and a local image can be used as wallpaper. Terminals without truecolor keep the Forge background.
 
-Press `f2` to cycle presentation:
-
-1. Extracted text. This is the normal view.
-2. A screenshot from the browser, also written to `cache/latest-screenshot.png`.
-3. The browser's own window, using the same dedicated profile. Rover restarts the browser without headless mode. This is the fallback for sites that do not reduce to text.
-
-File uploads are not read by Rover. Use the native window for those.
+Websites render in Rover's window. `f2` switches the terminal between a short note and the home-style page text. File uploads and page interaction happen in the Rover window.
 
 ## Keyboard
 
@@ -199,7 +192,8 @@ The selected browser still applies its own policies. Sites can still track you t
 | `downloads.json` | Download metadata, not the files |
 | `browsers.json` | Manual browsers and profile overrides |
 | `session.json` | Tab URLs for restore |
-| `profiles/` | Dedicated browser profiles, including site data the browser stores |
+| `profiles/` | Dedicated profiles for the automation adapters |
+| `webview/` | Embedded engine profile, including site data |
 | `cache/` | Rover's page cache and the latest screenshot |
 | `downloads/` | Default download directory |
 
@@ -227,8 +221,8 @@ cargo build --release
 
 ## Limitations
 
-- Terminal text is not the page's layout. Complex applications, canvas, and WebGL need the screenshot or the native window.
-- Firefox forward history is not tracked by this adapter. Back is tracked only for navigations Rover requested. The adapter has not been run against Firefox here.
-- Download progress depends on Chromium download events. The Firefox adapter reports downloads as unavailable.
-- Linux and Windows paths and process shutdown are implemented and untested here.
-- Rover cannot answer a permission prompt while the browser is headless. Use the native window.
+- The embedded engine is the platform webview: WebKit on macOS, WebView2 on Windows, WebKitGTK on Linux. Rover does not ship Chromium or Firefox and does not embed installed browser applications.
+- Linux and Windows embedded builds are implemented and were not run here.
+- The terminal does not draw the page. Interaction with the website happens in Rover's window.
+- Download completion is reported. Byte-by-byte progress is not.
+- On macOS, closing the page window hides it. Quit from the terminal.

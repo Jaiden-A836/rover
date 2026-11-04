@@ -71,6 +71,28 @@ impl Capabilities {
         }
     }
 
+    /// The platform webview embedded in Rover's own window.
+    ///
+    /// Page text is not extracted. The website itself is in the window.
+    pub fn embedded() -> Self {
+        Self {
+            launch: true,
+            navigation: true,
+            back_forward: true,
+            reload: true,
+            stop: true,
+            tabs: true,
+            page_state: true,
+            content: false,
+            interaction: false,
+            scroll: false,
+            screenshots: false,
+            downloads: true,
+            cookies: true,
+            native_window: true,
+        }
+    }
+
     /// Nothing is available.
     pub fn none() -> Self {
         Self {

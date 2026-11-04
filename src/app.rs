@@ -22,6 +22,7 @@ use crate::settings::{
 };
 use crate::storage::{self, JsonStore};
 use crate::suggest::{self, Suggestion};
+use crate::surface::{self, SurfaceCommand, SurfaceEvent, SurfaceHandle};
 use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
 use crate::ui::{self, HitMap, HomePage, home_lines};
@@ -36,7 +37,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -227,6 +228,7 @@ pub struct App {
     reopen_url: Option<String>,
     startup_done: bool,
     engine: Option<EngineHandle>,
+    surface: Option<SurfaceHandle>,
     press: Option<Press>,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
@@ -332,6 +334,7 @@ impl App {
             reopen_url: None,
             startup_done: false,
             engine: None,
+            surface: None,
             press: None,
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
@@ -427,6 +430,10 @@ impl App {
             SettingKey::SearchTemplate => self.settings.general.search_template.clone(),
             SettingKey::Homepage => self.settings.general.homepage.clone(),
             SettingKey::Startup => format!("{:?}", self.settings.general.startup).to_lowercase(),
+            SettingKey::RenderEngine => {
+                let engine = surface::select_engine(&self.settings.general.render_engine);
+                format!("{}  {}", engine.name, engine.id)
+            }
             SettingKey::DefaultBrowser => self
                 .settings
                 .general
@@ -518,18 +525,24 @@ impl App {
             } else {
                 Duration::from_secs(2)
             };
-            tokio::select! {
-                event = events.next() => {
-                    if let Some(Ok(event)) = event {
-                        self.on_terminal(event);
-                    }
+            let wake = {
+                let engine = &mut self.engine;
+                let surface = &mut self.surface;
+                tokio::select! {
+                    event = events.next() => Wake::Terminal(event),
+                    engine = recv_engine(engine) => Wake::Engine(engine),
+                    surface = recv_surface(surface) => Wake::Surface(surface),
+                    _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
-                engine = self.recv_engine() => {
-                    if let Some(event) = engine {
-                        self.on_engine(event);
-                    }
-                }
-                _ = tokio::time::sleep(wait) => {
+            };
+            match wake {
+                Wake::Terminal(Some(Ok(event))) => self.on_terminal(event),
+                Wake::Terminal(_) => {}
+                Wake::Engine(Some(event)) => self.on_engine(event),
+                Wake::Engine(None) => {}
+                Wake::Surface(Some(event)) => self.on_surface(event),
+                Wake::Surface(None) => {}
+                Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
                     if self.connected && (!loading || self.tick % 16 == 0) {
                         self.send(EngineCommand::Health);
@@ -537,15 +550,10 @@ impl App {
                 }
             }
         }
+        drop(terminal);
+        drop(_guard);
         self.shutdown().await;
         Ok(())
-    }
-
-    async fn recv_engine(&mut self) -> Option<EngineEvent> {
-        match self.engine.as_mut() {
-            Some(engine) => engine.recv().await,
-            None => std::future::pending().await,
-        }
     }
 
     fn on_terminal(&mut self, event: Event) {
@@ -685,15 +693,16 @@ impl App {
             Action::Cancel => self.cancel(),
             Action::Back => self.history_move(true),
             Action::Forward => self.history_move(false),
-            Action::Reload => self.with_tab(|id| EngineCommand::Reload { tab: id }),
-            Action::Stop => self.with_tab(|id| EngineCommand::Stop { tab: id }),
-            Action::NewTab => self.send(EngineCommand::NewTab { url: None }),
+            Action::Reload => self.reload_tab(),
+            Action::Stop => self.stop_tab(),
+            Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(),
             Action::CloseTabAt(index) => self.close_tab_at(index),
             Action::NextTab => self.cycle_tab(1),
             Action::PrevTab => self.cycle_tab(-1),
             Action::SelectTab(index) => {
                 self.tabs.select(index);
+                self.sync_surface_tab();
             }
             Action::ShiftTabs(delta) => self.cycle_tab(delta),
             Action::Move(delta) => self.move_selection(delta),
@@ -850,14 +859,14 @@ impl App {
                     self.navigate(homepage, false);
                 }
             }
-            StartupBehavior::Blank => self.send(EngineCommand::NewTab { url: None }),
+            StartupBehavior::Blank => self.new_tab(),
             StartupBehavior::Restore => {
                 let session = self.store.load_session().unwrap_or_default();
                 if session.tabs.is_empty() {
                     return;
                 }
                 for tab in session.tabs {
-                    self.send(EngineCommand::NewTab { url: Some(tab.url) });
+                    self.navigate(tab.url, true);
                 }
             }
         }
@@ -890,6 +899,10 @@ impl App {
         let url = match location {
             Location::Url(url) | Location::Search { url, .. } => url,
         };
+        if self.surface.is_some() {
+            self.navigate_surface(url, new_tab);
+            return;
+        }
         if !self.connected && !self.connecting {
             self.fail("No browser is connected.".into());
             return;
@@ -1030,6 +1043,15 @@ impl App {
     }
 
     fn launch_selected(&mut self) {
+        if self.surface.is_some() {
+            let engine = surface::select_engine(&self.settings.general.render_engine);
+            self.status = format!(
+                "Installed browsers are not embedded. Rover renders with {} in its own window.",
+                engine.name
+            );
+            self.mode = Mode::Browse;
+            return;
+        }
         let Some(browser) = self.selected_browser().cloned() else {
             self.fail("No browser is selected.".into());
             return;
@@ -1064,9 +1086,7 @@ impl App {
             .unwrap_or_else(|| self.store.download_dir());
         let request = LaunchRequest {
             profile_dir: profile,
-            // A real terminal gets the browser window beside it. Headless is for
-            // a session with no display.
-            headless: self.settings.browser.headless && !std::io::stdout().is_terminal(),
+            headless: self.settings.browser.headless,
             download_dir: download,
             extra_args: browser.extra_args.clone(),
             private_session: self.settings.privacy.private_session,
@@ -1151,6 +1171,16 @@ impl App {
             };
             return;
         }
+        if self.surface.is_some() {
+            self.with_surface_tab(|id| {
+                if back {
+                    SurfaceCommand::Back { id }
+                } else {
+                    SurfaceCommand::Forward { id }
+                }
+            });
+            return;
+        }
         self.with_tab(|id| {
             if back {
                 EngineCommand::Back { tab: id }
@@ -1172,6 +1202,10 @@ impl App {
             return;
         }
         let id = tab.id.clone();
+        if self.surface.is_some() {
+            self.send_surface(SurfaceCommand::Close { id });
+            return;
+        }
         self.send(EngineCommand::CloseTab { tab: id });
     }
 
@@ -1182,6 +1216,10 @@ impl App {
         }
         let next = (self.tabs.active as i32 + delta).rem_euclid(len) as usize;
         self.tabs.select(next);
+        self.sync_surface_tab();
+        if self.surface.is_some() {
+            return;
+        }
         if let Some(tab) = self.tabs.current() {
             if !tab.is_local() {
                 let id = tab.id.clone();
@@ -1343,18 +1381,17 @@ impl App {
     }
 
     fn cycle_presentation(&mut self) {
-        self.presentation = Presentation::Native;
-        let Some(tab) = self.tabs.current() else {
-            self.status = "Open a page and the browser window will sit beside the terminal.".into();
-            return;
-        };
-        if tab.is_local() {
-            self.status = "Open a page and the browser window will sit beside the terminal.".into();
+        if self.surface.is_some() {
+            self.presentation = if self.presentation == Presentation::Native {
+                Presentation::Document
+            } else {
+                Presentation::Native
+            };
+            self.status = "The website is in Rover's window.".into();
             return;
         }
-        let id = tab.id.clone();
-        self.send(EngineCommand::ShowWindow { tab: id });
-        self.status = "Page window brought forward. This terminal still controls it.".into();
+        self.presentation = Presentation::Document;
+        self.status = "The page stays in the terminal.".into();
     }
 
     fn copy_selection(&mut self) {
@@ -1402,6 +1439,7 @@ impl App {
                 self.settings.general.startup =
                     cycle_startup(self.settings.general.startup, forward);
             }
+            SettingKey::RenderEngine => self.cycle_render_engine(forward),
             SettingKey::DefaultBrowser => self.cycle_default_browser(forward),
             SettingKey::History => self.settings.privacy.history_enabled ^= true,
             SettingKey::ClearCookies => self.settings.privacy.clear_cookies_on_exit ^= true,
@@ -1798,9 +1836,6 @@ impl App {
         let _ = self.store.save_session(&self.tabs.session_snapshot());
         self.request_images(&id, &content);
         self.page_cache.insert(state.url.clone(), content);
-        if !state.url.starts_with("rover://") && state.url != "about:blank" {
-            self.send(EngineCommand::ShowWindow { tab: id });
-        }
         if let Some(error) = state.error {
             self.error = Some(error);
         } else {
@@ -2153,11 +2188,303 @@ impl App {
 
     async fn shutdown(&mut self) {
         if self.settings.privacy.clear_cookies_on_exit && self.connected {
-            self.send(EngineCommand::ClearCookies);
+            if self.surface.is_some() {
+                self.send_surface(SurfaceCommand::ClearData);
+            } else {
+                self.send(EngineCommand::ClearCookies);
+            }
             tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if self.surface.is_some() {
+            self.send_surface(SurfaceCommand::Shutdown);
+            return;
         }
         self.send(EngineCommand::Shutdown);
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    pub(crate) fn attach_surface(
+        &mut self,
+        proxy: tao::event_loop::EventLoopProxy<SurfaceCommand>,
+        incoming: std::sync::mpsc::Receiver<SurfaceEvent>,
+    ) {
+        let download = self
+            .settings
+            .browser
+            .download_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.store.download_dir());
+        let engine = surface::select_engine(&self.settings.general.render_engine);
+        self.settings.general.render_engine = engine.id.to_string();
+        self.browser_name = engine.name.to_string();
+        self.connecting = true;
+        self.presentation = Presentation::Native;
+        self.status = "Starting the Rover window.".into();
+        self.surface = Some(surface::attach(proxy, incoming));
+        self.send_surface(SurfaceCommand::Configure {
+            download_dir: download,
+            incognito: self.settings.privacy.private_session,
+        });
+    }
+
+    fn navigate_surface(&mut self, url: String, new_tab: bool) {
+        let replace = self.tabs.current().is_some_and(Tab::is_local);
+        if new_tab || replace {
+            self.open_surface_tab(Some(url));
+            return;
+        }
+        let Some(tab) = self.tabs.current() else {
+            self.open_surface_tab(Some(url));
+            return;
+        };
+        let id = tab.id.clone();
+        if let Some(tab) = self.tabs.current_mut() {
+            tab.loading = true;
+            tab.url = url.clone();
+        }
+        self.send_surface(SurfaceCommand::Navigate { id, url });
+    }
+
+    fn open_surface_tab(&mut self, url: Option<String>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let url = url.unwrap_or_else(|| "about:blank".into());
+        self.send_surface(SurfaceCommand::Open { id, url });
+    }
+
+    fn new_tab(&mut self) {
+        if self.surface.is_some() {
+            self.open_surface_tab(None);
+            return;
+        }
+        self.send(EngineCommand::NewTab { url: None });
+    }
+
+    fn reload_tab(&mut self) {
+        if self.surface.is_some() {
+            self.with_surface_tab(|id| SurfaceCommand::Reload { id });
+            return;
+        }
+        self.with_tab(|id| EngineCommand::Reload { tab: id });
+    }
+
+    fn stop_tab(&mut self) {
+        if self.surface.is_some() {
+            self.with_surface_tab(|id| SurfaceCommand::Stop { id });
+            return;
+        }
+        self.with_tab(|id| EngineCommand::Stop { tab: id });
+    }
+
+    fn with_surface_tab(&mut self, command: impl FnOnce(String) -> SurfaceCommand) {
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.is_local() {
+            return;
+        }
+        let id = tab.id.clone();
+        self.send_surface(command(id));
+    }
+
+    fn sync_surface_tab(&mut self) {
+        if self.surface.is_none() {
+            return;
+        }
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.is_local() {
+            self.send_surface(SurfaceCommand::SetVisible(false));
+            return;
+        }
+        let id = tab.id.clone();
+        self.send_surface(SurfaceCommand::Activate { id });
+    }
+
+    fn send_surface(&mut self, command: SurfaceCommand) {
+        if let Some(surface) = &self.surface {
+            surface.send(command);
+        }
+    }
+
+    fn cycle_render_engine(&mut self, forward: bool) {
+        let available: Vec<_> = surface::engines()
+            .iter()
+            .copied()
+            .filter(|engine| engine.available)
+            .collect();
+        if available.is_empty() {
+            self.status = surface::platform_engine().requirement.into();
+            return;
+        }
+        let current = available
+            .iter()
+            .position(|engine| engine.id == self.settings.general.render_engine)
+            .unwrap_or(0);
+        let len = available.len() as i32;
+        let next = (current as i32 + if forward { 1 } else { -1 }).rem_euclid(len) as usize;
+        self.settings.general.render_engine = available[next].id.to_string();
+        self.browser_name = available[next].name.to_string();
+        self.status = available[next].requirement.into();
+    }
+
+    fn on_surface(&mut self, event: SurfaceEvent) {
+        match event {
+            SurfaceEvent::Ready { name, id, detail } => {
+                self.connecting = false;
+                self.connected = true;
+                self.browser_name = name;
+                self.browser_version = id;
+                self.capabilities = Capabilities::embedded();
+                self.presentation = Presentation::Native;
+                self.status = detail;
+                self.error = None;
+                if self.startup_done {
+                    return;
+                }
+                self.startup_done = true;
+                self.open_startup();
+            }
+            SurfaceEvent::Failed { message } => {
+                self.connecting = false;
+                self.fail(message);
+            }
+            SurfaceEvent::Opened { id, url } => {
+                self.install_tab(id, url, String::new());
+            }
+            SurfaceEvent::Navigated {
+                id,
+                url,
+                title,
+                can_back,
+                can_forward,
+                loading,
+            } => self.install_surface_page(id, url, title, can_back, can_forward, loading),
+            SurfaceEvent::Title { id, title } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+                    if !title.is_empty() {
+                        tab.title = title;
+                    }
+                }
+                self.set_window_title();
+            }
+            SurfaceEvent::Closed { id } => {
+                self.tabs.close(&id);
+                if self.tabs.tabs.is_empty() {
+                    self.tabs = TabSet::with_welcome(PageContent::welcome(1));
+                }
+                self.sync_surface_tab();
+            }
+            SurfaceEvent::Popup { url } => self.navigate(url, true),
+            SurfaceEvent::Download {
+                url,
+                filename,
+                path,
+                success,
+            } => {
+                self.downloads.upsert(crate::downloads::DownloadUpdate {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    url,
+                    filename,
+                    path,
+                    received: 0,
+                    total: None,
+                    state: if success {
+                        crate::downloads::DownloadState::Completed
+                    } else {
+                        crate::downloads::DownloadState::Failed
+                    },
+                    error: None,
+                });
+                let _ = self.store.save_downloads(&self.downloads);
+            }
+        }
+    }
+
+    fn install_surface_page(
+        &mut self,
+        id: String,
+        url: String,
+        title: String,
+        can_back: bool,
+        can_forward: bool,
+        loading: bool,
+    ) {
+        let shown = if title.is_empty() {
+            url.clone()
+        } else {
+            title.clone()
+        };
+        let content = PageContent {
+            title: shown.clone(),
+            url: url.clone(),
+            blocks: vec![
+                Block::Heading {
+                    level: 1,
+                    text: shown.clone(),
+                },
+                Block::Paragraph {
+                    text: "Rendered in Rover's window. Address, tabs, and history stay in this terminal.".into(),
+                },
+            ],
+            error: None,
+        };
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+            let url_changed = tab.url != url;
+            if !title.is_empty() {
+                tab.title = title.clone();
+            }
+            tab.url = url.clone();
+            tab.loading = loading;
+            tab.can_back = can_back;
+            tab.can_forward = can_forward;
+            tab.content = content;
+            if url_changed {
+                tab.scroll = 0;
+                tab.selected = 0;
+            }
+        }
+        if !loading
+            && !self.settings.privacy.private_session
+            && (url.starts_with("http://") || url.starts_with("https://"))
+        {
+            self.history.record(
+                &url,
+                &shown,
+                self.settings.privacy.history_enabled,
+                self.settings.privacy.history_retention_days,
+            );
+            let _ = self.store.save_history(&self.history);
+            let _ = self.store.save_session(&self.tabs.session_snapshot());
+        }
+        if loading {
+            self.status = format!("Loading {url}");
+        } else {
+            self.error = None;
+            self.status = url;
+        }
+    }
+}
+
+enum Wake {
+    Terminal(Option<std::io::Result<Event>>),
+    Engine(Option<EngineEvent>),
+    Surface(Option<SurfaceEvent>),
+    Tick,
+}
+
+async fn recv_engine(engine: &mut Option<EngineHandle>) -> Option<EngineEvent> {
+    match engine.as_mut() {
+        Some(engine) => engine.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_surface(surface: &mut Option<SurfaceHandle>) -> Option<SurfaceEvent> {
+    match surface.as_mut() {
+        Some(surface) => surface.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2296,7 +2623,7 @@ fn copy_text(text: &str) -> Result<(), String> {
     }
 }
 
-fn init_log(dir: &Path) {
+pub(crate) fn init_log(dir: &Path) {
     let path = dir.join("rover.log");
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)

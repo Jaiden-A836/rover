@@ -168,6 +168,21 @@ pub fn interactive(lines: &[VisualLine]) -> Vec<InteractiveRef> {
 
 /// Downsample a PNG into half-block cells.
 pub fn preview_png(bytes: &[u8], cols: u16, rows: u16) -> Option<ImagePreview> {
+    preview_limited(bytes, cols, rows, 120, 40)
+}
+
+/// Downsample an image into half-block cells.
+pub fn preview_image(bytes: &[u8], cols: u16, rows: u16) -> Option<ImagePreview> {
+    preview_limited(bytes, cols, rows, 200, 80)
+}
+
+fn preview_limited(
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    max_cols: u16,
+    max_rows: u16,
+) -> Option<ImagePreview> {
     if cols < 2 || rows < 1 || bytes.is_empty() {
         return None;
     }
@@ -177,8 +192,8 @@ pub fn preview_png(bytes: &[u8], cols: u16, rows: u16) -> Option<ImagePreview> {
     if width == 0 || height == 0 {
         return None;
     }
-    let cols = cols.min(120);
-    let rows = rows.min(40);
+    let cols = cols.min(max_cols);
+    let rows = rows.min(max_rows);
     let mut cells = Vec::with_capacity(usize::from(cols) * usize::from(rows));
     for row in 0..rows {
         let y0 = u32::from(row) * 2 * height / u32::from(rows).saturating_mul(2).max(1);

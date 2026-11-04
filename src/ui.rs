@@ -1,7 +1,13 @@
 //! Terminal interface.
 
+mod home;
+mod metrics;
 mod theme;
 mod view;
+pub(crate) mod wallpaper;
+
+pub use home::{HomePage, home_lines};
+pub use metrics::{FramePlan, Tier, layout_tabs, page_margin, plan, sidebar_width};
 
 pub use theme::Theme;
 pub use view::draw;
@@ -17,6 +23,11 @@ pub enum Panel {
     /// Browser list. `rows` is the number of browsers.
     Browsers {
         /// Clickable browser rows under the title.
+        rows: usize,
+    },
+    /// Wallpaper file list. `rows` is the number of entries.
+    Files {
+        /// Clickable directory entries under the title.
         rows: usize,
     },
     /// Help text.
@@ -38,6 +49,12 @@ pub struct HitMap {
     pub url: Option<Rect>,
     /// Browser name.
     pub browser: Option<Rect>,
+    /// Tab strip, including overflow controls.
+    pub tab_strip: Option<Rect>,
+    /// Show the previous tabs.
+    pub tab_earlier: Option<Rect>,
+    /// Show the following tabs.
+    pub tab_later: Option<Rect>,
     /// Tab index rectangles.
     pub tabs: Vec<(Rect, usize)>,
     /// New-tab control.

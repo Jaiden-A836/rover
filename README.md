@@ -141,6 +141,8 @@ rover --data-dir /path/to/rover-data
 
 The location field accepts a URL or a search. `javascript:` and `vbscript:` are rejected. Internal pages such as `rover://welcome` stay inside Rover and are not sent to the browser.
 
+The home screen can show the Rover wordmark, a welcome sentence, and a few shortcuts. In Settings, Home screen can be minimal, the wordmark and welcome sentence can be hidden, and a local image can be used as wallpaper. Terminals without truecolor keep the Forge background.
+
 Press `f2` to cycle presentation:
 
 1. Extracted text. This is the normal view.

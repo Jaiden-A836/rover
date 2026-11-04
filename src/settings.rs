@@ -38,6 +38,17 @@ pub enum Density {
     Comfortable,
 }
 
+/// How much the home screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeLayout {
+    /// Wordmark, welcome line, search, and a few shortcuts.
+    #[default]
+    Standard,
+    /// Search field and shortcuts only.
+    Minimal,
+}
+
 /// Which sidebar opens at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +110,25 @@ pub struct InterfaceSettings {
     pub density: Density,
     /// Sidebar shown when Rover starts.
     pub sidebar: SidebarDefault,
+    /// Home screen density.
+    #[serde(default)]
+    pub home_layout: HomeLayout,
+    /// Draw the Rover wordmark on the home screen.
+    #[serde(default = "enabled")]
+    pub show_logo: bool,
+    /// Draw the welcome sentence on the home screen.
+    #[serde(default = "enabled")]
+    pub show_welcome: bool,
+    /// Use `wallpaper` as the home background when it can be shown.
+    #[serde(default)]
+    pub wallpaper_enabled: bool,
+    /// Local image used when wallpaper is enabled. Empty keeps the Forge background.
+    #[serde(default)]
+    pub wallpaper: String,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 /// Persisted settings document.
@@ -142,6 +172,11 @@ impl Default for Settings {
                 theme: ThemeChoice::Forge,
                 density: Density::Comfortable,
                 sidebar: SidebarDefault::Hidden,
+                home_layout: HomeLayout::Standard,
+                show_logo: true,
+                show_welcome: true,
+                wallpaper_enabled: false,
+                wallpaper: String::new(),
             },
         }
     }
@@ -176,6 +211,11 @@ pub enum SettingKey {
     PrivateSession,
     Theme,
     Density,
+    HomeLayout,
+    ShowLogo,
+    ShowWelcome,
+    WallpaperEnabled,
+    Wallpaper,
     Sidebar,
     Headless,
     DownloadDir,
@@ -194,16 +234,21 @@ impl SettingKey {
             Self::Homepage,
             Self::Startup,
             Self::DefaultBrowser,
+            Self::Theme,
+            Self::Density,
+            Self::Sidebar,
+            Self::HomeLayout,
+            Self::ShowLogo,
+            Self::ShowWelcome,
+            Self::WallpaperEnabled,
+            Self::Wallpaper,
+            Self::Headless,
+            Self::DownloadDir,
             Self::History,
             Self::HistoryDays,
             Self::ClearCookies,
             Self::ThirdPartyCookies,
             Self::PrivateSession,
-            Self::Theme,
-            Self::Density,
-            Self::Sidebar,
-            Self::Headless,
-            Self::DownloadDir,
             Self::ClearHistory,
             Self::ClearCache,
             Self::Export,
@@ -226,6 +271,11 @@ impl SettingKey {
             Self::PrivateSession => "Private session",
             Self::Theme => "Theme",
             Self::Density => "Density",
+            Self::HomeLayout => "Home screen",
+            Self::ShowLogo => "Show Rover logo",
+            Self::ShowWelcome => "Show welcome text",
+            Self::WallpaperEnabled => "Custom wallpaper",
+            Self::Wallpaper => "Wallpaper file",
             Self::Sidebar => "Sidebar",
             Self::Headless => "Headless browser",
             Self::DownloadDir => "Download directory",
@@ -248,6 +298,10 @@ impl SettingKey {
                 | Self::PrivateSession
                 | Self::Theme
                 | Self::Density
+                | Self::HomeLayout
+                | Self::ShowLogo
+                | Self::ShowWelcome
+                | Self::WallpaperEnabled
                 | Self::Sidebar
                 | Self::Headless
         )
@@ -267,5 +321,16 @@ mod tests {
                 .search_template
                 .contains("{query}")
         );
+    }
+
+    #[test]
+    fn missing_wallpaper_stays_empty() {
+        let mut value = serde_json::to_value(Settings::default()).expect("value");
+        value["interface"]
+            .as_object_mut()
+            .expect("interface")
+            .remove("wallpaper");
+        let settings: Settings = serde_json::from_value(value).expect("settings");
+        assert!(settings.interface.wallpaper.is_empty());
     }
 }

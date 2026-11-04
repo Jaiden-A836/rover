@@ -20,6 +20,8 @@ pub struct Theme {
     pub panel: Color,
     /// Deep surface for the location field.
     pub field: Color,
+    /// Soft steel for dividers.
+    pub border: Color,
     /// Warm-light primary text.
     pub text: Color,
     /// Metadata and hints.
@@ -51,6 +53,7 @@ impl Theme {
                 bg: Color::Rgb(0x17, 0x1B, 0x21),
                 panel: Color::Rgb(0x34, 0x3B, 0x46),
                 field: Color::Rgb(0x22, 0x27, 0x2F),
+                border: Color::Rgb(0x48, 0x51, 0x5D),
                 text: Color::Rgb(0xE5, 0xE8, 0xEE),
                 muted: Color::Rgb(0xA5, 0xAD, 0xB9),
                 steel: Color::Rgb(0x8F, 0x9C, 0xAC),
@@ -67,6 +70,7 @@ impl Theme {
                 bg: Color::Indexed(234),
                 panel: Color::Indexed(238),
                 field: Color::Indexed(236),
+                border: Color::Indexed(240),
                 text: Color::Indexed(255),
                 muted: Color::Indexed(248),
                 steel: Color::Indexed(246),
@@ -86,6 +90,7 @@ impl Theme {
             bg: Color::Reset,
             panel: Color::Reset,
             field: Color::Reset,
+            border: Color::Reset,
             text: Color::Reset,
             muted: Color::Reset,
             steel: Color::Reset,

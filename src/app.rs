@@ -7,8 +7,8 @@ use crate::browser::profile::profile_dir;
 use crate::browser::runtime::{EngineCommand, EngineEvent, EngineHandle};
 use crate::browser::types::{BrowserFamily, BrowserRecord, BrowserSource, LaunchRequest};
 use crate::cache::{self, PageCache};
-use crate::content::present::{interactive, layout, preview_png, reveal};
-use crate::content::{Block, PageContent};
+use crate::content::present::{interactive, preview_png, reveal};
+use crate::content::{Block, ImagePreview, PageContent, VisualLine};
 use crate::downloads::DownloadList;
 use crate::error::RoverError;
 use crate::history::History;
@@ -17,12 +17,12 @@ use crate::input::{self, Action};
 use crate::interaction::{Interaction, InteractiveKind};
 use crate::navigation::{Location, is_internal, resolve_location};
 use crate::settings::{
-    Density, SettingKey, Settings, SidebarDefault, StartupBehavior, ThemeChoice,
+    Density, HomeLayout, SettingKey, Settings, SidebarDefault, StartupBehavior, ThemeChoice,
 };
 use crate::storage::{self, JsonStore};
 use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
-use crate::ui::{self, HitMap};
+use crate::ui::{self, HitMap, HomePage, home_lines};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEvent, MouseEventKind,
 };
@@ -73,6 +73,8 @@ pub enum Mode {
     Settings,
     /// Browser list.
     Browsers,
+    /// Wallpaper file picker.
+    Files,
     /// Single-line editor.
     Prompt(Prompt),
 }
@@ -191,6 +193,8 @@ pub struct App {
     pub hits: HitMap,
     /// Cell under the pointer.
     pub hover: Option<Position>,
+    /// First visible tab when the strip overflows.
+    pub tab_scroll: usize,
     /// Terminal capabilities.
     pub caps: TerminalCaps,
     /// Content width from the last frame.
@@ -212,6 +216,18 @@ pub struct App {
     startup_done: bool,
     engine: Option<EngineHandle>,
     press: Option<Press>,
+    picker_dir: PathBuf,
+    picker_entries: Vec<PathBuf>,
+    picker_index: usize,
+    wallpaper_cache: Option<WallpaperCache>,
+    last_title: String,
+}
+
+struct WallpaperCache {
+    path: String,
+    cols: u16,
+    rows: u16,
+    image: Option<ImagePreview>,
 }
 
 struct Press {
@@ -287,6 +303,7 @@ impl App {
             tick: 0,
             hits: HitMap::default(),
             hover: None,
+            tab_scroll: 0,
             caps,
             content_width: 80,
             content_height: 24,
@@ -300,6 +317,11 @@ impl App {
             startup_done: false,
             engine: None,
             press: None,
+            picker_dir: PathBuf::new(),
+            picker_entries: Vec::new(),
+            picker_index: 0,
+            wallpaper_cache: None,
+            last_title: String::new(),
         };
         if launch {
             app.engine = Some(EngineHandle::spawn());
@@ -339,6 +361,41 @@ impl App {
             .unwrap_or_default()
     }
 
+    pub(crate) fn page_lines(&self) -> Vec<VisualLine> {
+        let width = self.content_width.max(8) as usize;
+        let height = self.content_height.max(1) as usize;
+        let Some(tab) = self.tabs.current() else {
+            return Vec::new();
+        };
+        if tab.url == "rover://welcome" {
+            let mut shortcuts = Vec::new();
+            if self.settings.privacy.history_enabled {
+                for entry in self.history.entries.iter().take(3) {
+                    shortcuts.push((entry.title.clone(), entry.url.clone()));
+                }
+            }
+            for item in self.bookmarks.search("") {
+                let Some(url) = item.url else { continue };
+                shortcuts.push((item.title, url));
+                if shortcuts.len() == 4 {
+                    break;
+                }
+            }
+            shortcuts.truncate(4);
+            return home_lines(HomePage {
+                width,
+                height,
+                show_logo: self.settings.interface.show_logo,
+                show_welcome: self.settings.interface.show_welcome,
+                layout: self.settings.interface.home_layout,
+                connected: self.connected,
+                browser: &self.browser_name,
+                shortcuts: &shortcuts,
+            });
+        }
+        crate::content::present::layout(&tab.content, width, self.settings.interface.density)
+    }
+
     /// Whether any tab is loading.
     pub fn is_loading(&self) -> bool {
         self.tabs.tabs.iter().any(|tab| tab.loading) || self.connecting
@@ -365,6 +422,20 @@ impl App {
             }
             SettingKey::PrivateSession => on_off(self.settings.privacy.private_session),
             SettingKey::Theme => format!("{:?}", self.settings.interface.theme).to_lowercase(),
+            SettingKey::HomeLayout => match self.settings.interface.home_layout {
+                HomeLayout::Standard => "standard".into(),
+                HomeLayout::Minimal => "minimal".into(),
+            },
+            SettingKey::ShowLogo => on_off(self.settings.interface.show_logo),
+            SettingKey::ShowWelcome => on_off(self.settings.interface.show_welcome),
+            SettingKey::WallpaperEnabled => on_off(self.settings.interface.wallpaper_enabled),
+            SettingKey::Wallpaper => {
+                if self.settings.interface.wallpaper.is_empty() {
+                    "built-in".into()
+                } else {
+                    self.settings.interface.wallpaper.clone()
+                }
+            }
             SettingKey::Density => format!("{:?}", self.settings.interface.density).to_lowercase(),
             SettingKey::Sidebar => format!("{:?}", self.settings.interface.sidebar).to_lowercase(),
             SettingKey::Headless => on_off(self.settings.browser.headless),
@@ -420,6 +491,7 @@ impl App {
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
+            self.set_window_title();
             let loading = self.is_loading();
             let wait = if loading {
                 Duration::from_millis(120)
@@ -458,6 +530,7 @@ impl App {
 
     fn on_terminal(&mut self, event: Event) {
         match event {
+            Event::Paste(text) => self.paste_text(&text),
             Event::Key(key) => {
                 if let Some(action) = input::key_action(self, key) {
                     self.apply(action);
@@ -574,7 +647,7 @@ impl App {
         if leave_overlay
             && matches!(
                 self.mode,
-                Mode::Help | Mode::Settings | Mode::Browsers | Mode::Prompt(_)
+                Mode::Help | Mode::Settings | Mode::Browsers | Mode::Files | Mode::Prompt(_)
             )
         {
             self.mode = Mode::Browse;
@@ -600,6 +673,7 @@ impl App {
             Action::SelectTab(index) => {
                 self.tabs.select(index);
             }
+            Action::ShiftTabs(delta) => self.cycle_tab(delta),
             Action::Move(delta) => self.move_selection(delta),
             Action::ScrollLines(delta) => self.scroll_lines(delta),
             Action::Top => self.jump(true),
@@ -646,6 +720,13 @@ impl App {
                 }
             }
             Action::BrowserConnect => self.connect_selected_browser(),
+            Action::PickerMove(delta) => self.picker_move(delta),
+            Action::PickerOpen => self.picker_open(),
+            Action::PickerPick(index) => {
+                self.picker_index = index;
+                self.picker_open();
+            }
+            Action::PickerUp => self.picker_up(),
             Action::BrowserAdd => {
                 self.open_prompt(PromptKind::ManualBrowser, "Executable", String::new())
             }
@@ -769,6 +850,10 @@ impl App {
             self.mode = Mode::Help;
             return;
         }
+        if raw == "rover://location" {
+            self.prompt_location();
+            return;
+        }
         let location = match resolve_location(&raw, &self.settings.general.search_template) {
             Ok(location) => location,
             Err(err) => {
@@ -875,7 +960,7 @@ impl App {
     fn cancel(&mut self) {
         if matches!(
             self.mode,
-            Mode::Prompt(_) | Mode::Help | Mode::Settings | Mode::Browsers
+            Mode::Prompt(_) | Mode::Help | Mode::Settings | Mode::Browsers | Mode::Files
         ) {
             self.mode = Mode::Browse;
             return;
@@ -1051,13 +1136,11 @@ impl App {
         if !matches!(self.sidebar, Sidebar::Hidden) && matches!(self.mode, Mode::Browse) {
             // Keyboard movement stays on the page. Sidebar uses [ and ].
         }
-        let width = self.content_width.max(8) as usize;
         let height = self.content_height;
-        let density = self.settings.interface.density;
+        let lines = self.page_lines();
         let Some(tab) = self.tabs.current_mut() else {
             return;
         };
-        let lines = layout(&tab.content, width, density);
         let targets = interactive(&lines);
         if targets.is_empty() {
             let max = lines.len().saturating_sub(height as usize) as i32;
@@ -1070,25 +1153,21 @@ impl App {
     }
 
     fn scroll_lines(&mut self, delta: i32) {
-        let width = self.content_width.max(8) as usize;
         let height = self.content_height.max(1);
-        let density = self.settings.interface.density;
+        let len = self.page_lines().len() as i32;
         let Some(tab) = self.tabs.current_mut() else {
             return;
         };
-        let len = layout(&tab.content, width, density).len() as i32;
         let max = (len - height as i32).max(0);
         tab.scroll = (tab.scroll as i32 + delta).clamp(0, max) as u16;
     }
 
     fn set_scroll(&mut self, scroll: i32) {
-        let width = self.content_width.max(8) as usize;
         let height = self.content_height.max(1);
-        let density = self.settings.interface.density;
+        let len = self.page_lines().len() as i32;
         let Some(tab) = self.tabs.current_mut() else {
             return;
         };
-        let len = layout(&tab.content, width, density).len() as i32;
         let max = (len - height as i32).max(0);
         tab.scroll = scroll.clamp(0, max) as u16;
     }
@@ -1107,29 +1186,21 @@ impl App {
     }
 
     fn activate_selection(&mut self, new_tab: bool) {
-        let width = self.content_width.max(8) as usize;
-        let density = self.settings.interface.density;
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        let lines = layout(&tab.content, width, density);
+        let selected = self.tabs.current().map(|tab| tab.selected).unwrap_or(0);
+        let lines = self.page_lines();
         let targets = interactive(&lines);
-        let Some(target) = targets.get(tab.selected).cloned() else {
+        let Some(target) = targets.get(selected).cloned() else {
             return;
         };
         self.activate_element(target.element_id, target.href, new_tab);
     }
 
     fn activate_element(&mut self, element_id: String, href: Option<String>, new_tab: bool) {
-        let width = self.content_width.max(8) as usize;
-        let density = self.settings.interface.density;
-        let located = self.tabs.current().and_then(|tab| {
-            interactive(&layout(&tab.content, width, density))
-                .into_iter()
-                .enumerate()
-                .find(|(_, item)| item.element_id == element_id)
-                .map(|(index, item)| (index, item.kind))
-        });
+        let located = interactive(&self.page_lines())
+            .into_iter()
+            .enumerate()
+            .find(|(_, item)| item.element_id == element_id)
+            .map(|(index, item)| (index, item.kind));
         let kind = if let Some((index, kind)) = located {
             if let Some(tab) = self.tabs.current_mut() {
                 tab.selected = index;
@@ -1222,14 +1293,10 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
-        let width = self.content_width.max(8) as usize;
-        let density = self.settings.interface.density;
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        let lines = layout(&tab.content, width, density);
+        let selected = self.tabs.current().map(|tab| tab.selected).unwrap_or(0);
+        let lines = self.page_lines();
         let targets = interactive(&lines);
-        let Some(target) = targets.get(tab.selected) else {
+        let Some(target) = targets.get(selected) else {
             self.status = "Nothing to copy.".into();
             return;
         };
@@ -1277,6 +1344,20 @@ impl App {
                 self.settings.privacy.block_third_party_cookies ^= true
             }
             SettingKey::PrivateSession => self.settings.privacy.private_session ^= true,
+            SettingKey::HomeLayout => {
+                self.settings.interface.home_layout =
+                    if self.settings.interface.home_layout == HomeLayout::Standard {
+                        HomeLayout::Minimal
+                    } else {
+                        HomeLayout::Standard
+                    };
+            }
+            SettingKey::ShowLogo => self.settings.interface.show_logo ^= true,
+            SettingKey::ShowWelcome => self.settings.interface.show_welcome ^= true,
+            SettingKey::WallpaperEnabled => {
+                self.settings.interface.wallpaper_enabled ^= true;
+                self.wallpaper_cache = None;
+            }
             SettingKey::Theme => {
                 self.settings.interface.theme =
                     if self.settings.interface.theme == ThemeChoice::Forge {
@@ -1361,6 +1442,7 @@ impl App {
                 "Import",
                 self.default_backup(),
             ),
+            SettingKey::Wallpaper => self.open_picker(),
             SettingKey::SearchName
             | SettingKey::SearchTemplate
             | SettingKey::Homepage
@@ -1387,6 +1469,7 @@ impl App {
                 self.settings.general.search_template = text.into();
             }
             SettingKey::Homepage => self.settings.general.homepage = text.into(),
+            SettingKey::Wallpaper => self.settings.interface.wallpaper = text.trim().to_string(),
             SettingKey::HistoryDays => match text.parse::<u32>() {
                 Ok(days) => self.settings.privacy.history_retention_days = days,
                 Err(_) => {
@@ -1718,6 +1801,162 @@ impl App {
         prompt.cursor = (prompt.cursor as i32 + delta).clamp(0, len) as usize;
     }
 
+    pub(crate) fn picker_rows(&self) -> Vec<String> {
+        let mut rows = vec![format!("Folder  {}", self.picker_dir.display())];
+        if self.picker_entries.is_empty() {
+            rows.push("This folder has no visible files.".into());
+        }
+        for path in &self.picker_entries {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("file");
+            let marker = if path.is_dir() { "> " } else { "  " };
+            rows.push(format!("{marker}{name}"));
+        }
+        rows
+    }
+
+    pub(crate) fn picker_len(&self) -> usize {
+        self.picker_entries.len()
+    }
+
+    pub(crate) fn picker_index(&self) -> usize {
+        self.picker_index
+    }
+
+    pub(crate) fn cached_wallpaper(&mut self, cols: u16, rows: u16) -> Option<ImagePreview> {
+        if !self.caps.truecolor || !self.settings.interface.wallpaper_enabled {
+            return None;
+        }
+        let path = self.settings.interface.wallpaper.clone();
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(cache) = &self.wallpaper_cache {
+            if cache.path == path && cache.cols == cols && cache.rows == rows {
+                return cache.image.clone();
+            }
+        }
+        let image = ui::wallpaper::load(Path::new(&path), cols, rows);
+        self.wallpaper_cache = Some(WallpaperCache {
+            path,
+            cols,
+            rows,
+            image: image.clone(),
+        });
+        image
+    }
+
+    fn open_picker(&mut self) {
+        let start = if self.settings.interface.wallpaper.is_empty() {
+            directories::UserDirs::new()
+                .map(|dirs| dirs.home_dir().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            let path = PathBuf::from(&self.settings.interface.wallpaper);
+            if path.is_dir() {
+                path
+            } else {
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            }
+        };
+        self.read_picker(&start);
+        self.mode = Mode::Files;
+    }
+
+    fn read_picker(&mut self, dir: &Path) {
+        let mut entries = Vec::new();
+        if let Ok(read) = std::fs::read_dir(dir) {
+            for item in read.flatten() {
+                let path = item.path();
+                let hidden = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'));
+                if hidden {
+                    continue;
+                }
+                entries.push(path);
+            }
+        }
+        entries.sort_by(|left, right| {
+            right
+                .is_dir()
+                .cmp(&left.is_dir())
+                .then_with(|| left.file_name().cmp(&right.file_name()))
+        });
+        entries.truncate(200);
+        self.picker_dir = dir.to_path_buf();
+        self.picker_index = 0;
+        self.picker_entries = entries;
+    }
+
+    fn picker_move(&mut self, delta: i32) {
+        let len = self.picker_entries.len();
+        self.picker_index = shift_index(self.picker_index, len, delta);
+    }
+
+    fn picker_open(&mut self) {
+        let Some(path) = self.picker_entries.get(self.picker_index).cloned() else {
+            return;
+        };
+        if path.is_dir() {
+            self.read_picker(&path);
+            return;
+        }
+        self.settings.interface.wallpaper = path.display().to_string();
+        self.settings.interface.wallpaper_enabled = true;
+        self.wallpaper_cache = None;
+        let _ = self.store.save_settings(&self.settings);
+        self.mode = Mode::Settings;
+        self.status = "Wallpaper selected. It appears when the terminal supports truecolor.".into();
+    }
+
+    fn picker_up(&mut self) {
+        let Some(parent) = self.picker_dir.parent() else {
+            return;
+        };
+        let parent = parent.to_path_buf();
+        if parent != self.picker_dir {
+            self.read_picker(&parent);
+        }
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        let text = text.replace(['\n', '\r', '\t'], "");
+        if text.is_empty() {
+            return;
+        }
+        if let Mode::Prompt(prompt) = &mut self.mode {
+            let index = char_byte(prompt.buffer.as_str(), prompt.cursor);
+            prompt.buffer.insert_str(index, &text);
+            prompt.cursor += text.chars().count();
+            return;
+        }
+        self.open_prompt(PromptKind::Location, "Location", text);
+    }
+
+    fn set_window_title(&mut self) {
+        let page = self
+            .tabs
+            .current()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_default();
+        let title = if page.is_empty() || page == "Rover" {
+            "Rover".to_string()
+        } else {
+            format!("{page} - Rover")
+        };
+        if title == self.last_title {
+            return;
+        }
+        self.last_title = title.clone();
+        let _ = execute!(io::stdout(), crossterm::terminal::SetTitle(title));
+    }
+
     fn place_cursor(&mut self, cursor: usize) {
         let Mode::Prompt(prompt) = &mut self.mode else {
             return;
@@ -1962,5 +2201,29 @@ mod tests {
         }
         assert!(text.contains("Rover"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interface_draws_at_several_terminal_sizes() {
+        for (width, height) in [(60, 18), (80, 24), (120, 40), (160, 50)] {
+            let root = std::env::temp_dir().join(format!("rover-size-{}-{}", width, uuid::Uuid::new_v4()));
+            let mut app = App::open(root.clone(), None, false).expect("app");
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| ui::draw(frame, &mut app))
+                .expect("draw");
+            let mut text = String::new();
+            let buffer = terminal.backend().buffer();
+            for y in 0..buffer.area().height {
+                for x in 0..buffer.area().width {
+                    if let Some(cell) = buffer.cell((x, y)) {
+                        text.push_str(cell.symbol());
+                    }
+                }
+            }
+            assert!(text.contains("Rover"), "{width}x{height}");
+            assert!(!text.contains('█'), "{width}x{height}");
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }

@@ -38,6 +38,8 @@ pub enum Action {
     PrevTab,
     /// Select a tab by index.
     SelectTab(usize),
+    /// Scroll the tab strip.
+    ShiftTabs(i32),
     /// Move the selection.
     Move(i32),
     /// Scroll the document.
@@ -87,6 +89,14 @@ pub enum Action {
     BrowserPick(usize),
     /// Use the selected browser.
     BrowserConnect,
+    /// Move the wallpaper picker.
+    PickerMove(i32),
+    /// Open the picker selection.
+    PickerOpen,
+    /// Choose a picker row and open it.
+    PickerPick(usize),
+    /// Go up one directory in the picker.
+    PickerUp,
     /// Add an executable.
     BrowserAdd,
     /// Set a profile directory.
@@ -190,6 +200,9 @@ pub fn key_action(app: &App, key: KeyEvent) -> Option<Action> {
     if matches!(app.mode, Mode::Browsers) {
         return browser_key(key);
     }
+    if matches!(app.mode, Mode::Files) {
+        return files_key(key);
+    }
     browse_key(app, key, ctrl, alt, shift)
 }
 
@@ -231,6 +244,16 @@ fn browser_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Enter => Some(Action::BrowserConnect),
         KeyCode::Char('a') => Some(Action::BrowserAdd),
         KeyCode::Char('p') => Some(Action::BrowserProfile),
+        _ => None,
+    }
+}
+
+fn files_key(key: KeyEvent) -> Option<Action> {
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => Some(Action::PickerMove(1)),
+        KeyCode::Up | KeyCode::Char('k') => Some(Action::PickerMove(-1)),
+        KeyCode::Enter => Some(Action::PickerOpen),
+        KeyCode::Backspace | KeyCode::Left => Some(Action::PickerUp),
         _ => None,
     }
 }
@@ -309,6 +332,9 @@ pub fn mouse_action(hits: &HitMap, mouse: MouseEvent) -> Option<Action> {
 }
 
 fn scroll_target(hits: &HitMap, position: Position, delta: i32) -> Option<Action> {
+    if hits.tab_strip.is_some_and(|area| area.contains(position)) {
+        return Some(Action::ShiftTabs(delta.signum()));
+    }
     if hits
         .sidebar_area
         .is_some_and(|area| area.contains(position))
@@ -319,6 +345,7 @@ fn scroll_target(hits: &HitMap, position: Position, delta: i32) -> Option<Action
         return match hits.panel {
             Some(Panel::Settings) => Some(Action::SettingMove(delta.signum())),
             Some(Panel::Browsers { .. }) => Some(Action::BrowserMove(delta.signum())),
+            Some(Panel::Files { .. }) => Some(Action::PickerMove(delta.signum())),
             Some(Panel::Help) | None => Some(Action::ScrollLines(delta)),
         };
     }
@@ -351,6 +378,12 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
     }
     if contains(hits.browser, position) {
         return Some(Action::Browsers);
+    }
+    if contains(hits.tab_earlier, position) {
+        return Some(Action::ShiftTabs(-1));
+    }
+    if contains(hits.tab_later, position) {
+        return Some(Action::ShiftTabs(1));
     }
     if contains(hits.new_tab, position) {
         return Some(Action::NewTab);
@@ -385,6 +418,7 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
             return match hits.panel {
                 Some(Panel::Settings) => Some(Action::SettingPick(*index)),
                 Some(Panel::Browsers { .. }) => Some(Action::BrowserPick(*index)),
+                Some(Panel::Files { .. }) => Some(Action::PickerPick(*index)),
                 Some(Panel::Help) | None => None,
             };
         }

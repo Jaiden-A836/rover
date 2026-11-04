@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 /// Largest encoded image Rover will decode.
 pub const MAX_BYTES: usize = 3_000_000;
-/// Longest edge after decoding, in pixels.
+/// Longest edge after decoding an inline image, in pixels.
 const MAX_EDGE: u32 = 640;
+/// Longest edge for a browser viewport capture.
+const VIEWPORT_EDGE: u32 = 1920;
 /// Cached bitmaps. Each one is already limited to [`MAX_EDGE`].
 const CACHE_CAP: usize = 16;
 
@@ -80,12 +82,34 @@ impl ImageCache {
     }
 }
 
+/// One captured browser viewport.
+#[derive(Clone, Debug)]
+pub struct PageFrame {
+    /// Rendered page.
+    pub image: Arc<DynamicImage>,
+    /// CSS viewport width. Clicks use this, not the bitmap width.
+    pub css_width: u32,
+    /// CSS viewport height.
+    pub css_height: u32,
+    /// Changes whenever a new capture replaces the picture.
+    pub generation: u64,
+}
+
 /// Decode a browser or network payload into a bounded bitmap.
 pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
+    decode_edge(bytes, MAX_EDGE)
+}
+
+/// Decode a viewport screenshot without shrinking it to an inline-image size.
+pub fn decode_viewport(bytes: &[u8]) -> Result<DynamicImage, String> {
+    decode_edge(bytes, VIEWPORT_EDGE)
+}
+
+fn decode_edge(bytes: &[u8], max_edge: u32) -> Result<DynamicImage, String> {
     if bytes.is_empty() {
         return Err("the image was empty".into());
     }
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > MAX_BYTES.saturating_mul(4) {
         return Err("the image is too large".into());
     }
     if looks_like_svg(bytes) {
@@ -93,7 +117,7 @@ pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     }
     let image = image::load_from_memory(bytes)
         .map_err(|err| format!("the image could not be decoded: {err}"))?;
-    Ok(limit_edge(image))
+    Ok(limit_edge(image, max_edge))
 }
 
 /// Raw bytes of a `data:` URL, when `src` is one.
@@ -132,14 +156,14 @@ pub fn fit_cells(px_w: u32, px_h: u32, max_cols: usize) -> (u16, u16) {
     (cols, rows)
 }
 
-fn limit_edge(image: DynamicImage) -> DynamicImage {
+fn limit_edge(image: DynamicImage, max_edge: u32) -> DynamicImage {
     let (width, height) = (image.width(), image.height());
     let edge = width.max(height);
-    if edge <= MAX_EDGE || edge == 0 {
+    if edge <= max_edge || edge == 0 {
         return image;
     }
-    let width = (u64::from(width) * u64::from(MAX_EDGE) / u64::from(edge)) as u32;
-    let height = (u64::from(height) * u64::from(MAX_EDGE) / u64::from(edge)) as u32;
+    let width = (u64::from(width) * u64::from(max_edge) / u64::from(edge)) as u32;
+    let height = (u64::from(height) * u64::from(max_edge) / u64::from(edge)) as u32;
     image.resize(width.max(1), height.max(1), FilterType::Triangle)
 }
 
@@ -202,6 +226,8 @@ mod tests {
         let image = decode(&png(2000, 1000, Rgba([10, 20, 30, 255]))).unwrap();
         assert!(image.width() <= MAX_EDGE);
         assert!(image.height() <= MAX_EDGE);
+        let viewport = decode_viewport(&png(80, 40, Rgba([255, 0, 0, 255]))).unwrap();
+        assert_eq!((viewport.width(), viewport.height()), (80, 40));
         assert!(image.width() > image.height());
     }
 

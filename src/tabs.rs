@@ -4,6 +4,7 @@
 //! the selected browser, but the rest of the application does not need that id.
 
 use crate::content::{ImagePreview, PageContent};
+use crate::media::PageFrame;
 use serde::{Deserialize, Serialize};
 
 /// One open tab.
@@ -29,6 +30,8 @@ pub struct Tab {
     pub selected: usize,
     /// Screenshot preview, when one has been captured.
     pub preview: Option<ImagePreview>,
+    /// Latest rendered viewport.
+    pub frame: Option<PageFrame>,
     /// Last page error.
     pub error: Option<String>,
 }
@@ -47,6 +50,7 @@ impl Tab {
             scroll: 0,
             selected: 0,
             preview: None,
+            frame: None,
             error: None,
         }
     }

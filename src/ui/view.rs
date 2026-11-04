@@ -668,8 +668,11 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             );
         }
         Mode::Browse | Mode::Prompt(_) => {
-            if matches!(app.presentation, Presentation::Screenshot) {
+            let local = app.tabs.current().is_none_or(|tab| tab.is_local());
+            if matches!(app.presentation, Presentation::Screenshot) && !local {
                 draw_screenshot(frame, app, main, theme);
+            } else if matches!(app.presentation, Presentation::Native) && !local {
+                draw_native(frame, main, theme);
             } else {
                 draw_page(frame, app, main, theme);
             }
@@ -831,52 +834,47 @@ fn paint_wallpaper(frame: &mut Frame, app: &mut App, area: Rect) {
 fn draw_screenshot(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     app.content_width = area.width;
     app.content_height = area.height;
-    let preview = app.tabs.current().and_then(|tab| tab.preview.clone());
-    let Some(preview) = preview else {
+    fill(frame, area, theme.bg);
+    let frame_image = app.tabs.current().and_then(|tab| tab.frame.clone());
+    let Some(page) = frame_image else {
         frame.render_widget(
-            Paragraph::new(
-                "No screenshot yet. Rover will capture one when the browser supports it.",
-            ),
+            Paragraph::new("Capturing the rendered page from the browser."),
             area,
         );
         return;
     };
-    if !theme.truecolor {
-        frame.render_widget(
-            Paragraph::new("This terminal is not advertising truecolor. The screenshot was saved in the cache directory."),
-            area,
-        );
+    let css_width = if page.css_width == 0 {
+        page.image.width()
+    } else {
+        page.css_width
+    };
+    let css_height = if page.css_height == 0 {
+        page.image.height()
+    } else {
+        page.css_height
+    };
+    app.hits.viewport = Some(area);
+    app.hits.viewport_css = (css_width, css_height);
+    if app
+        .graphics
+        .show(frame, area, "viewport", page.generation, &page.image)
+    {
         return;
     }
-    for row in 0..preview.rows.min(area.height) {
-        let mut spans = Vec::new();
-        for col in 0..preview.cols.min(area.width) {
-            let cell = &preview.cells[row as usize * preview.cols as usize + col as usize];
-            spans.push(Span::styled(
-                "▀",
-                Style::default()
-                    .fg(ratatui::style::Color::Rgb(
-                        cell.top[0],
-                        cell.top[1],
-                        cell.top[2],
-                    ))
-                    .bg(ratatui::style::Color::Rgb(
-                        cell.bottom[0],
-                        cell.bottom[1],
-                        cell.bottom[2],
-                    )),
-            ));
-        }
-        frame.render_widget(
-            Line::from(spans),
-            Rect {
-                x: area.x,
-                y: area.y + row,
-                width: area.width,
-                height: 1,
-            },
-        );
-    }
+    frame.render_widget(
+        Paragraph::new("This terminal cannot draw the page. Press f2 to open the browser window."),
+        area,
+    );
+}
+
+fn draw_native(frame: &mut Frame, area: Rect, theme: &Theme) {
+    fill(frame, area, theme.bg);
+    frame.render_widget(
+        Paragraph::new(
+            "The website is open in the browser window.\nRover still controls the address bar, tabs, and bookmarks.",
+        ),
+        area,
+    );
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
@@ -1079,9 +1077,8 @@ fn help_view(app: &App) -> Vec<String> {
         "Mouse: click controls and links. Drag or scroll to move. Right-click a tab to close it."
             .into(),
     );
-    if app.caps.kitty_graphics {
-        lines
-            .push("Kitty graphics were detected. Screenshots use truecolor blocks instead.".into());
+    if app.graphics.draws_pixels() {
+        lines.push(format!("Rendered pages use {}.", app.graphics.label()));
     }
     let start = app
         .tabs

@@ -7,7 +7,7 @@ use crate::browser::profile::profile_dir;
 use crate::browser::runtime::{EngineCommand, EngineEvent, EngineHandle};
 use crate::browser::types::{BrowserFamily, BrowserRecord, BrowserSource, LaunchRequest};
 use crate::cache::{self, PageCache};
-use crate::content::present::{interactive, preview_png, reveal};
+use crate::content::present::{interactive, reveal};
 use crate::content::{Block, ImagePreview, PageContent, VisualLine};
 use crate::downloads::DownloadList;
 use crate::error::RoverError;
@@ -205,6 +205,10 @@ pub struct App {
     pub(crate) images: ImageCache,
     /// Active terminal graphics protocol.
     pub(crate) graphics: crate::ui::graphics::Graphics,
+    /// A viewport capture is already queued.
+    frame_pending: bool,
+    /// Increments for each installed capture.
+    frame_seq: u64,
     /// Content width from the last frame.
     pub content_width: u16,
     /// Content height from the last frame.
@@ -315,6 +319,8 @@ impl App {
             caps,
             images: ImageCache::default(),
             graphics: crate::ui::graphics::Graphics::text(),
+            frame_pending: false,
+            frame_seq: 0,
             content_width: 80,
             content_height: 24,
             settings_index: 0,
@@ -502,15 +508,17 @@ impl App {
         let mut terminal = setup_terminal()?;
         let _guard = TerminalGuard;
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
+        if self.graphics.draws_pixels() {
+            self.presentation = Presentation::Screenshot;
+        }
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
             self.set_window_title();
             let loading = self.is_loading();
-            let wait = if matches!(self.mode, Mode::Prompt(_)) {
+            let visual = matches!(self.presentation, Presentation::Screenshot);
+            let wait = if matches!(self.mode, Mode::Prompt(_)) || loading || visual {
                 Duration::from_millis(500)
-            } else if loading {
-                Duration::from_millis(120)
             } else {
                 Duration::from_secs(2)
             };
@@ -529,6 +537,9 @@ impl App {
                     self.tick = self.tick.wrapping_add(1);
                     if self.connected && (!loading || self.tick % 16 == 0) {
                         self.send(EngineCommand::Health);
+                    }
+                    if visual && matches!(self.mode, Mode::Browse | Mode::Prompt(_)) {
+                        self.request_frame();
                     }
                 }
             }
@@ -776,6 +787,7 @@ impl App {
             Action::ClearLine => self.clear_prompt(),
             Action::PlaceCursor(cursor) => self.place_cursor(cursor),
             Action::SuggestMove(delta) => self.move_suggestion(delta),
+            Action::ViewportClick { x, y } => self.click_viewport(x, y),
         }
     }
 
@@ -806,6 +818,7 @@ impl App {
             }
             EngineEvent::Failed { message } => {
                 self.connecting = false;
+                self.frame_pending = false;
                 self.fail(message);
             }
             EngineEvent::Disconnected => {
@@ -825,7 +838,7 @@ impl App {
                 state,
                 content,
             } => self.install_page(tab, state, content),
-            EngineEvent::Screenshot { tab, png } => self.install_screenshot(tab, png),
+            EngineEvent::Viewport { tab, frame } => self.install_viewport(tab, frame),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::Download { update } => {
                 self.downloads.upsert(update);
@@ -1204,6 +1217,21 @@ impl App {
     }
 
     fn scroll_lines(&mut self, delta: i32) {
+        if matches!(self.presentation, Presentation::Screenshot) {
+            let Some(tab) = self.tabs.current() else {
+                return;
+            };
+            if !tab.is_local() {
+                let id = tab.id.clone();
+                self.send(EngineCommand::Scroll {
+                    tab: id,
+                    delta_y: delta.saturating_mul(140),
+                });
+                self.frame_pending = false;
+                self.request_frame();
+                return;
+            }
+        }
         let height = self.content_height.max(1);
         let len = self.page_lines().len() as i32;
         let Some(tab) = self.tabs.current_mut() else {
@@ -1334,11 +1362,12 @@ impl App {
             self.launch_selected();
         }
         if matches!(self.presentation, Presentation::Screenshot) {
-            self.with_tab(|id| EngineCommand::Screenshot { tab: id });
+            self.frame_pending = false;
+            self.request_frame();
         }
         self.status = match self.presentation {
             Presentation::Document => "Showing extracted text.".into(),
-            Presentation::Screenshot => "Showing a browser screenshot.".into(),
+            Presentation::Screenshot => "Showing the rendered page.".into(),
             Presentation::Native => "Opening the browser window.".into(),
         };
     }
@@ -1730,6 +1759,7 @@ impl App {
             scroll: 0,
             selected: 0,
             preview: None,
+            frame: None,
             error: None,
         };
         self.tabs.open_browser_tab(tab);
@@ -1768,6 +1798,7 @@ impl App {
                 tab.scroll = 0;
                 tab.selected = 0;
                 tab.preview = None;
+                tab.frame = None;
             }
         }
         if !self.settings.privacy.private_session {
@@ -1782,6 +1813,13 @@ impl App {
         let _ = self.store.save_session(&self.tabs.session_snapshot());
         self.request_images(&id, &content);
         self.page_cache.insert(state.url.clone(), content);
+        if matches!(self.presentation, Presentation::Screenshot) {
+            self.frame_pending = false;
+            self.request_frame();
+        }
+        if matches!(self.presentation, Presentation::Native) {
+            self.send(EngineCommand::ShowWindow { tab: id });
+        }
         if let Some(error) = state.error {
             self.error = Some(error);
         } else {
@@ -1842,15 +1880,41 @@ impl App {
         self.images.insert_failed(&src, message);
     }
 
-    fn install_screenshot(&mut self, id: String, png: Vec<u8>) {
-        let preview = preview_png(&png, self.content_width.max(8), self.content_height.max(1));
+    fn request_frame(&mut self) {
+        if self.frame_pending || !matches!(self.presentation, Presentation::Screenshot) {
+            return;
+        }
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.is_local() || !self.connected {
+            return;
+        }
+        let id = tab.id.clone();
+        self.frame_pending = true;
+        self.send(EngineCommand::Screenshot { tab: id });
+    }
+
+    fn install_viewport(&mut self, id: String, mut frame: crate::media::PageFrame) {
+        self.frame_pending = false;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        frame.generation = self.frame_seq;
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
-            tab.preview = preview;
+            tab.frame = Some(frame);
         }
-        match cache::write_screenshot(&self.store.cache_dir(), &png) {
-            Ok(path) => self.status = format!("Screenshot saved to {}.", path.display()),
-            Err(err) => self.fail(err.to_string()),
+    }
+
+    fn click_viewport(&mut self, x: u32, y: u32) {
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.is_local() {
+            return;
         }
+        let id = tab.id.clone();
+        self.send(EngineCommand::ViewportClick { tab: id, x, y });
+        self.frame_pending = false;
+        self.request_frame();
     }
 
     fn with_tab(&mut self, command: impl FnOnce(String) -> EngineCommand) {

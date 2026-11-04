@@ -86,6 +86,10 @@ pub struct HitMap {
     pub help: Option<Rect>,
     /// Omnibox suggestion rows and the text they submit.
     pub suggestions: Vec<(Rect, String)>,
+    /// Rendered page area, when visual mode is showing a capture.
+    pub viewport: Option<Rect>,
+    /// CSS size of `viewport`.
+    pub viewport_css: (u32, u32),
     /// The location field is the open prompt.
     pub editing: bool,
     /// Columns from the left of the location field to the prompt text.

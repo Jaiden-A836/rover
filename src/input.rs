@@ -145,6 +145,8 @@ pub enum Action {
     PlaceCursor(usize),
     /// Move the highlighted search suggestion.
     SuggestMove(i32),
+    /// Click the rendered page, in CSS pixels.
+    ViewportClick { x: u32, y: u32 },
 }
 
 /// Shortcut descriptions used by the help screen.
@@ -168,7 +170,7 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
             "Bookmarks / history / downloads",
         ),
         ("s / o", "Settings / browsers"),
-        ("f2", "Document, screenshot, or native window"),
+        ("f2", "Text, rendered page, or browser window"),
         ("y", "Copy the selection"),
         ("?  f1", "Help"),
         ("q", "Quit"),
@@ -450,6 +452,18 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
                 Some(Panel::Files { .. }) => Some(Action::PickerPick(*index)),
                 Some(Panel::Help) | None => None,
             };
+        }
+    }
+    if let Some(area) = hits.viewport {
+        if area.contains(position) {
+            let (x, y) = crate::ui::graphics::cell_to_css(
+                area,
+                position.x,
+                position.y,
+                hits.viewport_css.0,
+                hits.viewport_css.1,
+            );
+            return Some(Action::ViewportClick { x, y });
         }
     }
     for (rect, value) in &hits.suggestions {

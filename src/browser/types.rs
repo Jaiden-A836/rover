@@ -97,6 +97,17 @@ pub struct LaunchRequest {
     pub block_third_party_cookies: bool,
 }
 
+/// A PNG of the browser's current viewport, plus its CSS size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewportShot {
+    /// PNG bytes from the browser.
+    pub png: Vec<u8>,
+    /// Layout viewport width in CSS pixels.
+    pub css_width: u32,
+    /// Layout viewport height in CSS pixels.
+    pub css_height: u32,
+}
+
 /// Result of a successful launch. The control URL is not retained here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionInfo {

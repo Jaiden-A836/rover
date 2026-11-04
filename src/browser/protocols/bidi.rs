@@ -135,6 +135,18 @@ pub async fn evaluate(
         .ok_or_else(|| RoverError::Protocol("Firefox did not return text Rover can read".into()))
 }
 
+/// Ask Firefox to show this browsing context.
+pub async fn activate(client: &WsClient, context: &str) -> Result<(), RoverError> {
+    client
+        .call(
+            "browsingContext.activate",
+            json!({ "context": context }),
+            Duration::from_secs(5),
+        )
+        .await?;
+    Ok(())
+}
+
 /// Move through session history.
 pub async fn traverse(client: &WsClient, context: &str, delta: i32) -> Result<(), RoverError> {
     client

@@ -4,7 +4,9 @@
 //! construct CDP or WebDriver messages.
 
 use crate::browser::capabilities::Capabilities;
-use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
+use crate::browser::types::{
+    BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo, ViewportShot,
+};
 use crate::content::PageContent;
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
@@ -71,8 +73,14 @@ pub trait BrowserAdapter: Send {
     /// Scroll the browser window. The terminal view also scrolls locally.
     async fn scroll(&mut self, target: &str, delta_y: i32) -> Result<(), RoverError>;
 
-    /// Capture a PNG screenshot.
-    async fn screenshot(&mut self, target: &str) -> Result<Vec<u8>, RoverError>;
+    /// Capture the rendered viewport.
+    async fn screenshot(&mut self, target: &str) -> Result<ViewportShot, RoverError>;
+
+    /// Click a CSS point in the rendered viewport.
+    async fn click_viewport(&mut self, target: &str, x: u32, y: u32) -> Result<(), RoverError>;
+
+    /// Bring the browser's own window forward.
+    async fn show_window(&mut self, target: &str) -> Result<(), RoverError>;
 
     /// Read one image the page has already extracted.
     ///

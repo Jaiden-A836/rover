@@ -9,7 +9,9 @@ use crate::browser::process::{ManagedProcess, firefox_args, free_loopback_port, 
 use crate::browser::profile::remove_private_profile;
 use crate::browser::protocols::bidi;
 use crate::browser::protocols::ws::WsClient;
-use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
+use crate::browser::types::{
+    BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo, ViewportShot,
+};
 use crate::content::PageContent;
 use crate::content::extract::{
     ImagePayload, extraction_script, image_script, parse_extraction, parse_image_payload,
@@ -17,7 +19,8 @@ use crate::content::extract::{
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::{
-    Interaction, activation_script, scroll_script, set_value_script, state_script, submit_script,
+    Interaction, activation_script, click_script, scroll_script, set_value_script, state_script,
+    submit_script, viewport_script,
 };
 use crate::security::LOOPBACK;
 use crate::security::validate_profile_dir;
@@ -279,9 +282,31 @@ impl BrowserAdapter for FirefoxAdapter {
         Ok(())
     }
 
-    async fn screenshot(&mut self, target: &str) -> Result<Vec<u8>, RoverError> {
+    async fn screenshot(&mut self, target: &str) -> Result<ViewportShot, RoverError> {
         self.require_context(target)?;
-        bidi::screenshot(self.client()?, target).await
+        let png = bidi::screenshot(self.client()?, target).await?;
+        let text = bidi::evaluate(self.client()?, target, viewport_script())
+            .await
+            .unwrap_or_else(|_| "{}".into());
+        let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        let css_width = value.get("w").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let css_height = value.get("h").and_then(Value::as_u64).unwrap_or(0) as u32;
+        Ok(ViewportShot {
+            png,
+            css_width,
+            css_height,
+        })
+    }
+
+    async fn click_viewport(&mut self, target: &str, x: u32, y: u32) -> Result<(), RoverError> {
+        self.require_context(target)?;
+        let _ = bidi::evaluate(self.client()?, target, &click_script(x, y)).await?;
+        Ok(())
+    }
+
+    async fn show_window(&mut self, target: &str) -> Result<(), RoverError> {
+        self.require_context(target)?;
+        bidi::activate(self.client()?, target).await
     }
 
     async fn read_image(

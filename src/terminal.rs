@@ -1,7 +1,7 @@
 //! Terminal capability detection.
 //!
-//! The interface works with ordinary text. Color and image previews are used
-//! only when the terminal advertises support for them.
+//! The interface works without graphics. Color and page pictures are used
+//! when the terminal can show them.
 
 use std::env;
 use std::io::{self, IsTerminal};
@@ -15,11 +15,10 @@ pub struct TerminalCaps {
     pub truecolor: bool,
     /// Mouse reporting should be enabled.
     pub mouse: bool,
-    /// Kitty graphics protocol is advertised.
+    /// Kitty's environment variable is set.
     ///
-    /// Rover does not draw through that protocol. Screenshot previews use
-    /// Unicode half blocks when truecolor is available, which works in more
-    /// terminals. The flag is recorded so the limitation can be explained.
+    /// The drawing path is chosen later by querying the terminal. This flag
+    /// is only an environment hint.
     pub kitty_graphics: bool,
 }
 

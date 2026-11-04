@@ -11,7 +11,9 @@ use crate::browser::profile::remove_private_profile;
 use crate::browser::protocols::cdp;
 use crate::browser::protocols::http;
 use crate::browser::protocols::ws::WsClient;
-use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
+use crate::browser::types::{
+    BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo, ViewportShot,
+};
 use crate::content::PageContent;
 use crate::content::extract::{
     ImagePayload, extraction_script, image_script, parse_extraction, parse_image_payload,
@@ -19,7 +21,8 @@ use crate::content::extract::{
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::{
-    Interaction, activation_script, scroll_script, set_value_script, state_script, submit_script,
+    Interaction, activation_script, click_script, scroll_script, set_value_script, state_script,
+    submit_script, viewport_script,
 };
 use crate::security::{ensure_loopback_ws, validate_profile_dir};
 use async_trait::async_trait;
@@ -322,16 +325,72 @@ impl BrowserAdapter for ChromiumAdapter {
         Ok(())
     }
 
-    async fn screenshot(&mut self, target: &str) -> Result<Vec<u8>, RoverError> {
-        let result = self
-            .page_mut(target)?
+    async fn screenshot(&mut self, target: &str) -> Result<ViewportShot, RoverError> {
+        let page = self.page_mut(target)?;
+        let result = page
             .call(
                 "Page.captureScreenshot",
-                json!({ "format": "png" }),
+                json!({
+                    "format": "png",
+                    "fromSurface": true,
+                    "captureBeyondViewport": false
+                }),
                 Duration::from_secs(20),
             )
             .await?;
-        cdp::screenshot_png(&result)
+        let png = cdp::screenshot_png(&result)?;
+        let text = cdp::evaluate(self.page_mut(target)?, viewport_script())
+            .await
+            .unwrap_or_else(|_| "{}".into());
+        let (css_width, css_height) = viewport_size(&text);
+        Ok(ViewportShot {
+            png,
+            css_width,
+            css_height,
+        })
+    }
+
+    async fn click_viewport(&mut self, target: &str, x: u32, y: u32) -> Result<(), RoverError> {
+        let _ = cdp::evaluate(self.page_mut(target)?, &click_script(x, y)).await?;
+        Ok(())
+    }
+
+    async fn show_window(&mut self, target: &str) -> Result<(), RoverError> {
+        let browser = self.browser()?;
+        browser
+            .call(
+                "Target.activateTarget",
+                json!({ "targetId": target }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let window = browser
+            .call(
+                "Browser.getWindowForTarget",
+                json!({ "targetId": target }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let Some(window_id) = window.get("windowId").and_then(Value::as_i64) else {
+            return Ok(());
+        };
+        browser
+            .call(
+                "Browser.setWindowBounds",
+                json!({
+                    "windowId": window_id,
+                    "bounds": {
+                        "windowState": "normal",
+                        "left": 40,
+                        "top": 40,
+                        "width": 1280,
+                        "height": 840
+                    }
+                }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn read_image(
@@ -484,6 +543,15 @@ fn prepare_profile(request: &LaunchRequest) -> Result<(), RoverError> {
     Ok(())
 }
 
+fn viewport_size(json_text: &str) -> (u32, u32) {
+    let Ok(value) = serde_json::from_str::<Value>(json_text) else {
+        return (0, 0);
+    };
+    let width = value.get("w").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let height = value.get("h").and_then(Value::as_u64).unwrap_or(0) as u32;
+    (width, height)
+}
+
 async fn browser_socket(port: u16) -> Result<(String, String), RoverError> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut last_error = None;
@@ -588,5 +656,58 @@ mod tests {
         let _ = adapter.disconnect().await;
         let _ = fs::remove_dir_all(&root);
         outcome.expect("chrome image round trip");
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn chrome_screenshot_shows_the_painted_page() {
+        let executable =
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        if !executable.exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("rover-shot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let page_path = root.join("page.html");
+        fs::write(
+            &page_path,
+            "<html><body style=\"margin:0;background:#ff0000\"></body></html>",
+        )
+        .unwrap();
+        let url = format!("file://{}", page_path.display());
+        let mut adapter = ChromiumAdapter::new(BrowserRecord {
+            id: "chrome".into(),
+            name: "Chrome".into(),
+            family: BrowserFamily::Chromium,
+            executable,
+            profile_dir: None,
+            extra_args: Vec::new(),
+            source: BrowserSource::Manual,
+        });
+        adapter
+            .launch(LaunchRequest {
+                profile_dir: root.join("profile"),
+                headless: true,
+                download_dir: root.join("downloads"),
+                extra_args: Vec::new(),
+                private_session: true,
+                block_third_party_cookies: false,
+            })
+            .await
+            .expect("launch");
+        let tab = adapter.create_tab(Some(&url)).await.expect("tab");
+        let shot = adapter.screenshot(&tab.target_id).await.expect("shot");
+        let image = media::decode_viewport(&shot.png).expect("decode");
+        let rgba = image.to_rgba8();
+        let pixel = rgba.get_pixel(rgba.width() / 2, rgba.height() / 2);
+        let _ = adapter.disconnect().await;
+        let _ = fs::remove_dir_all(&root);
+        assert!(image.width() > 100, "width {}", image.width());
+        assert!(
+            pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40,
+            "center pixel was {pixel:?}, css {}x{}",
+            shot.css_width,
+            shot.css_height
+        );
     }
 }

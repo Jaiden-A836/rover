@@ -241,6 +241,7 @@ pub struct App {
     dock_stamp: Option<(bool, u16, u16, u16, u16, u16, u16)>,
     pub(crate) dock_placed: bool,
     pub(crate) dock_detail: String,
+    pub(crate) page_paused: bool,
 }
 
 struct WallpaperCache {
@@ -353,6 +354,7 @@ impl App {
             dock_stamp: None,
             dock_placed: false,
             dock_detail: String::new(),
+            page_paused: false,
         };
         if launch {
             app.engine = Some(EngineHandle::spawn());
@@ -526,8 +528,8 @@ impl App {
     pub async fn run_tui(mut self) -> Result<(), RoverError> {
         let mut terminal = setup_terminal()?;
         let _guard = TerminalGuard;
-        self.reports = surface::probe_reports();
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
+        self.reports = surface::probe_reports();
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
@@ -1396,12 +1398,20 @@ impl App {
 
     fn cycle_presentation(&mut self) {
         if self.surface.is_some() {
-            self.presentation = if self.presentation == Presentation::Native {
-                Presentation::Document
-            } else {
-                Presentation::Native
-            };
-            self.status = "The page is drawn in the terminal.".into();
+            if self.presentation == Presentation::Native {
+                self.page_paused = !self.page_paused;
+                self.dock_stamp = None;
+                self.status = if self.page_paused {
+                    "Page hidden. Press f2 to show it again.".into()
+                } else {
+                    "The page is in the browsing area.".into()
+                };
+                return;
+            }
+            self.page_paused = false;
+            self.dock_stamp = None;
+            self.presentation = Presentation::Native;
+            self.status = "The page is in the browsing area.".into();
             return;
         }
         self.presentation = Presentation::Document;
@@ -2321,9 +2331,19 @@ impl App {
             return;
         }
         let show = matches!(self.presentation, Presentation::Native)
+            && !self.page_paused
             && matches!(self.mode, Mode::Browse)
             && self.tabs.current().is_some_and(|tab| !tab.is_local());
-        let area = self.hits.content.unwrap_or_default();
+        let mut area = self.hits.content.unwrap_or_default();
+        // Tabs, the address bar, and the status row stay outside the page.
+        if area.y < 3 {
+            let shift = 3 - area.y;
+            area.y = 3;
+            area.height = area.height.saturating_sub(shift);
+        }
+        if area.y + area.height >= self.term_rows {
+            area.height = self.term_rows.saturating_sub(area.y.saturating_add(1));
+        }
         let stamp = (
             show,
             self.term_cols,
@@ -2360,7 +2380,12 @@ impl App {
             surface::Shortcut::Quit => Action::Quit,
             surface::Shortcut::Help => Action::Help,
             surface::Shortcut::Presentation => Action::Presentation,
-            surface::Shortcut::Cancel => Action::Cancel,
+            surface::Shortcut::Cancel => {
+                self.page_paused = true;
+                self.dock_stamp = None;
+                self.status = "Page hidden. Press f2 to show it again.".into();
+                Action::Cancel
+            }
         };
         self.apply(action);
     }

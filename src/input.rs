@@ -170,7 +170,7 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
             "Bookmarks / history / downloads",
         ),
         ("s / o", "Settings / browsers"),
-        ("f2", "Show or hide the page in the terminal"),
+        ("f2", "Hide or show the page. Keys stay in Rover"),
         ("y", "Copy the selection"),
         ("?  f1", "Help"),
         ("q", "Quit"),

@@ -229,6 +229,8 @@ pub enum SurfaceCommand {
     SetVisible(bool),
     /// Move the page surface onto the terminal content area.
     Dock(DockTarget),
+    /// Give the keyboard back to the terminal without hiding the page.
+    ReturnKeyboard,
     /// Clear stored site data.
     ClearData,
     /// Internal: a document finished or started loading.

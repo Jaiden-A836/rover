@@ -91,6 +91,35 @@ pub fn map_cells(grid: &Grid, cells: Cells) -> Span {
     }
 }
 
+/// Keep the page inside `window` and clear of the terminal's own chrome.
+///
+/// Rover's tabs, address bar, and status row stay clickable even when the
+/// text-grid origin is a few pixels high.
+pub fn contain_page(mut frame: Span, window: Span, grid: &Grid, cells: Cells) -> Span {
+    let top_gap = title_inset() + f64::from(cells.y.max(1)) * grid.cell_height.max(1.0);
+    let bottom_gap = grid.cell_height.max(8.0);
+    let min_y = window.y + top_gap;
+    let max_bottom = window.y + window.height - bottom_gap;
+    if frame.y < min_y {
+        frame.height -= min_y - frame.y;
+        frame.y = min_y;
+    }
+    if frame.y + frame.height > max_bottom {
+        frame.height = max_bottom - frame.y;
+    }
+    if frame.x < window.x {
+        frame.width -= window.x - frame.x;
+        frame.x = window.x;
+    }
+    let max_right = window.x + window.width;
+    if frame.x + frame.width > max_right {
+        frame.width = max_right - frame.x;
+    }
+    frame.width = frame.width.max(1.0);
+    frame.height = frame.height.max(1.0);
+    frame
+}
+
 /// Choose the text-grid origin from a terminal report and a host window.
 ///
 /// Returns none when the only available window is too large to be the
@@ -122,10 +151,9 @@ pub fn grid_for(reports: &Reports, cols: u16, rows: u16, window: Option<Span>) -
         {
             return Some(grid);
         }
-        if reports.text_origin.is_some() {
-            return None;
+        if let Some(grid) = fit_window(window, width, height, cols, rows) {
+            return Some(grid);
         }
-        return fit_window(window, width, height, cols, rows);
     }
     implied_grid(window?, cols, rows)
 }
@@ -139,7 +167,7 @@ pub fn probe_reports() -> Reports {
     if out.write_all(b"\x1b[13;2t\x1b[14t\x1b[16t").is_err() || out.flush().is_err() {
         return tty_size();
     }
-    let bytes = read_reply(Duration::from_millis(160));
+    let bytes = read_reply(Duration::from_millis(280));
     let mut reports = parse_reports(&bytes);
     if reports.text_size.is_none() {
         reports.text_size = tty_size().text_size;
@@ -174,6 +202,12 @@ pub fn parse_reports(bytes: &[u8]) -> Reports {
 
 /// Process ids from the parent up to init.
 pub fn ancestor_pids() -> Vec<i32> {
+    use std::sync::OnceLock;
+    static PIDS: OnceLock<Vec<i32>> = OnceLock::new();
+    PIDS.get_or_init(collect_ancestors).clone()
+}
+
+fn collect_ancestors() -> Vec<i32> {
     let mut pids = Vec::new();
     let mut pid = parent_pid(std::process::id() as i32);
     for _ in 0..12 {
@@ -190,16 +224,36 @@ pub fn ancestor_pids() -> Vec<i32> {
 }
 
 /// The host window that best matches this terminal grid.
-pub fn terminal_window(cols: u16, rows: u16, cell: Option<(f64, f64)>) -> Option<OwnedWindow> {
-    let ancestors = ancestor_pids();
-    choose_window(&windows_for(&ancestors), cols, rows, cell)
+///
+/// `prefer` is the process that owned the terminal window last time. The
+/// frontmost app is included because Terminal.app is not always a parent:
+/// `login` is root, and a normal process cannot read that parent link.
+pub fn terminal_window(
+    cols: u16,
+    rows: u16,
+    cell: Option<(f64, f64)>,
+    prefer: Option<i32>,
+) -> Option<OwnedWindow> {
+    if let Some(pid) = prefer {
+        if let Some(window) = choose_window(&windows_for(&[pid]), cols, rows, cell) {
+            return Some(window);
+        }
+    }
+    if let Some(window) = choose_window(&windows_for(&ancestor_pids()), cols, rows, cell) {
+        return Some(window);
+    }
+    let front = front_pid().filter(|pid| *pid > 1 && *pid != std::process::id() as i32);
+    front.and_then(|pid| choose_window(&windows_for(&[pid]), cols, rows, cell))
 }
 
-/// Whether Rover or the terminal that launched it is the active app.
-pub fn foreground_allows() -> bool {
+/// Whether the page should stay on screen.
+///
+/// `terminal` is the process that owns the terminal window.
+pub fn foreground_allows(terminal: Option<i32>) -> bool {
     match front_pid() {
         None => true,
         Some(pid) if pid == std::process::id() as i32 => true,
+        Some(pid) if terminal == Some(pid) => true,
         Some(pid) => ancestor_pids().contains(&pid),
     }
 }
@@ -331,6 +385,18 @@ fn implied_grid(window: Span, cols: u16, rows: u16) -> Option<Grid> {
     if !sane_cell(cell_width, cell_height) {
         return None;
     }
+    // The text grid starts under the title bar. The console client rect on
+    // Windows is already the grid, so that inset stays zero there.
+    let title = title_inset();
+    let fitted = (window.height - title) / f64::from(rows);
+    if title > 0.0 && sane_cell(cell_width, fitted) {
+        return Some(Grid {
+            origin_x: window.x,
+            origin_y: window.y + title,
+            cell_width,
+            cell_height: fitted,
+        });
+    }
     Some(Grid {
         origin_x: window.x,
         origin_y: window.y,
@@ -339,8 +405,19 @@ fn implied_grid(window: Span, cols: u16, rows: u16) -> Option<Grid> {
     })
 }
 
+fn title_inset() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        28.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0.0
+    }
+}
+
 fn sane_cell(width: f64, height: f64) -> bool {
-    (5.0..=18.0).contains(&width) && (10.0..=32.0).contains(&height)
+    (4.0..=22.0).contains(&width) && (8.0..=40.0).contains(&height)
 }
 
 fn read_reply(limit: Duration) -> Vec<u8> {
@@ -487,12 +564,21 @@ fn parent_pid(pid: i32) -> Option<i32> {
             std::mem::size_of::<Info>() as i32,
         )
     };
-    if wrote < 20 {
-        return None;
+    if wrote >= 20 {
+        let info = unsafe { info.assume_init() };
+        let parent = info.ppid as i32;
+        if parent > 1 {
+            return Some(parent);
+        }
     }
-    let info = unsafe { info.assume_init() };
-    let parent = info.ppid as i32;
-    (parent > 0).then_some(parent)
+    // `login` runs as root. proc_pidinfo on it fails, which used to hide
+    // Terminal.app, the process that actually owns the window.
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "ppid="])
+        .output()
+        .ok()?;
+    let parent = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
+    (parent > 1).then_some(parent)
 }
 
 #[cfg(target_os = "macos")]
@@ -838,6 +924,33 @@ mod tests {
         assert_eq!(reports.text_origin, Some((40.0, 70.0)));
         assert_eq!(reports.text_size, Some((800.0, 540.0)));
         assert_eq!(reports.cell, Some((8.0, 18.0)));
+    }
+
+    #[test]
+    fn the_page_stays_below_the_terminal_chrome() {
+        let window = Span {
+            x: 0.0,
+            y: 40.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let grid = Grid {
+            origin_x: 0.0,
+            origin_y: 40.0,
+            cell_width: 8.0,
+            cell_height: 18.0,
+        };
+        let cells = Cells {
+            x: 0,
+            y: 3,
+            width: 100,
+            height: 28,
+        };
+        let frame = map_cells(&grid, cells);
+        let kept = contain_page(frame, window, &grid, cells);
+        let top = window.y + title_inset() + 3.0 * 18.0;
+        assert!(kept.y >= top - 0.1);
+        assert!(kept.y + kept.height <= window.y + window.height - 18.0 + 0.1);
     }
 
     #[test]

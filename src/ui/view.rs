@@ -874,8 +874,10 @@ fn draw_native(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     if app.dock_placed {
         return;
     }
-    let message = if app.dock_detail.is_empty() {
-        "The page is placed in this browsing area."
+    let message = if app.page_paused {
+        "Page hidden. Press f2 to show it here.\nThe tabs and address bar stay in this terminal."
+    } else if app.dock_detail.is_empty() {
+        "Placing the page in this area."
     } else {
         app.dock_detail.as_str()
     };

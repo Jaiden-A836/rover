@@ -19,6 +19,7 @@ pub mod navigation;
 pub mod security;
 pub mod settings;
 pub mod storage;
+pub mod suggest;
 pub mod tabs;
 pub mod terminal;
 pub mod ui;

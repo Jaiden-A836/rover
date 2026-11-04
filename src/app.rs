@@ -20,6 +20,7 @@ use crate::settings::{
     Density, HomeLayout, SettingKey, Settings, SidebarDefault, StartupBehavior, ThemeChoice,
 };
 use crate::storage::{self, JsonStore};
+use crate::suggest::{self, Suggestion};
 use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
 use crate::ui::{self, HitMap, HomePage, home_lines};
@@ -90,6 +91,8 @@ pub struct Prompt {
     pub buffer: String,
     /// Cursor in characters.
     pub cursor: usize,
+    /// Highlighted row in the location suggestion list.
+    pub suggestion: usize,
 }
 
 /// Prompt destination.
@@ -764,6 +767,7 @@ impl App {
             Action::MoveCursor(delta) => self.move_cursor(delta),
             Action::ClearLine => self.clear_prompt(),
             Action::PlaceCursor(cursor) => self.place_cursor(cursor),
+            Action::SuggestMove(delta) => self.move_suggestion(delta),
         }
     }
 
@@ -908,7 +912,24 @@ impl App {
             title: title.into(),
             buffer,
             cursor,
+            suggestion: 0,
         });
+    }
+
+    pub(crate) fn location_suggestions(&self) -> Vec<Suggestion> {
+        let Mode::Prompt(prompt) = &self.mode else {
+            return Vec::new();
+        };
+        if !matches!(prompt.kind, PromptKind::Location) {
+            return Vec::new();
+        }
+        suggest::suggestions(
+            &prompt.buffer,
+            &self.history,
+            &self.bookmarks,
+            &self.settings.general.search_template,
+            self.settings.privacy.history_enabled,
+        )
     }
 
     fn submit_prompt(&mut self, submit_form: bool) {
@@ -916,9 +937,23 @@ impl App {
             return;
         };
         let text = prompt.buffer.trim().to_string();
+        let picked = if matches!(prompt.kind, PromptKind::Location) {
+            suggest::suggestions(
+                &prompt.buffer,
+                &self.history,
+                &self.bookmarks,
+                &self.settings.general.search_template,
+                self.settings.privacy.history_enabled,
+            )
+            .into_iter()
+            .nth(prompt.suggestion)
+            .map(|item| item.value)
+        } else {
+            None
+        };
         self.mode = Mode::Browse;
         match prompt.kind {
-            PromptKind::Location => self.navigate(text, false),
+            PromptKind::Location => self.navigate(picked.unwrap_or(text), submit_form),
             PromptKind::Form { element_id, .. } => {
                 self.interact(Interaction::SetValue {
                     element_id: element_id.clone(),
@@ -1786,6 +1821,7 @@ impl App {
         let index = char_byte(prompt.buffer.as_str(), prompt.cursor);
         prompt.buffer.insert(index, ch);
         prompt.cursor += 1;
+        prompt.suggestion = 0;
     }
 
     fn backspace(&mut self) {
@@ -1798,6 +1834,7 @@ impl App {
         prompt.cursor -= 1;
         let index = char_byte(prompt.buffer.as_str(), prompt.cursor);
         prompt.buffer.remove(index);
+        prompt.suggestion = 0;
     }
 
     fn move_cursor(&mut self, delta: i32) {
@@ -1941,6 +1978,7 @@ impl App {
             let index = char_byte(prompt.buffer.as_str(), prompt.cursor);
             prompt.buffer.insert_str(index, &text);
             prompt.cursor += text.chars().count();
+            prompt.suggestion = 0;
             return;
         }
         self.open_prompt(PromptKind::Location, "Search", text);
@@ -1978,6 +2016,19 @@ impl App {
         };
         prompt.buffer.clear();
         prompt.cursor = 0;
+        prompt.suggestion = 0;
+    }
+
+    fn move_suggestion(&mut self, delta: i32) {
+        let count = self.location_suggestions().len() as i32;
+        let Mode::Prompt(prompt) = &mut self.mode else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let next = prompt.suggestion as i32 + delta;
+        prompt.suggestion = next.clamp(0, count - 1) as usize;
     }
 
     fn fail(&mut self, message: String) {

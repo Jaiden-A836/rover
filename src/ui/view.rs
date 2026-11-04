@@ -5,6 +5,7 @@ use crate::content::present::interactive;
 use crate::content::{LineStyle, VisualLine};
 use crate::input::help_lines;
 use crate::settings::SettingKey;
+use crate::suggest::{self, Suggestion, SuggestionKind};
 use crate::ui::{
     HitMap, LineHit, Panel, Theme, fit, layout_tabs, page_margin, plan, sidebar_width,
 };
@@ -34,6 +35,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_bookmarks(frame, app, regions.bookmarks, &theme);
     draw_body(frame, app, regions.body, &theme);
+    draw_suggestions(frame, app, regions.body, &theme);
     draw_status(frame, app, regions.status, &theme);
 }
 
@@ -193,6 +195,112 @@ fn draw_bookmarks(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         app.hits.bookmark_links.push((rect, url));
         x += width;
     }
+}
+
+fn draw_suggestions(frame: &mut Frame, app: &mut App, body: Rect, theme: &Theme) {
+    let (query, selected) = match &app.mode {
+        Mode::Prompt(prompt) if matches!(prompt.kind, PromptKind::Location) => {
+            (prompt.buffer.clone(), prompt.suggestion)
+        }
+        _ => return,
+    };
+    let items = suggest::suggestions(
+        &query,
+        &app.history,
+        &app.bookmarks,
+        &app.settings.general.search_template,
+        app.settings.privacy.history_enabled,
+    );
+    if items.is_empty() || body.width < 8 || body.height == 0 {
+        return;
+    }
+    let anchor = app.hits.url.unwrap_or(body);
+    let width = anchor.width.min(body.width).max(8);
+    let x = anchor
+        .x
+        .min(body.x.saturating_add(body.width.saturating_sub(width)));
+    let visible = (items.len() as u16).min(body.height) as usize;
+    let start = selected
+        .saturating_add(1)
+        .saturating_sub(visible)
+        .min(items.len().saturating_sub(visible));
+    for (offset, (index, item)) in items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
+        let rect = Rect {
+            x,
+            y: body.y + offset as u16,
+            width,
+            height: 1,
+        };
+        let selected = index == selected;
+        let bg = if selected { theme.panel } else { theme.field };
+        fill(frame, rect, bg);
+        frame.render_widget(
+            suggestion_line(item, selected, width as usize, theme, bg),
+            rect,
+        );
+        app.hits.suggestions.push((rect, item.value.clone()));
+    }
+}
+
+fn suggestion_line(
+    item: &Suggestion,
+    selected: bool,
+    width: usize,
+    theme: &Theme,
+    bg: ratatui::style::Color,
+) -> Line<'static> {
+    let glyph = match item.kind {
+        SuggestionKind::Search | SuggestionKind::RecentSearch => "⌕",
+        SuggestionKind::Bookmark => "★",
+        SuggestionKind::History => "↺",
+    };
+    let mark = if selected { "▸" } else { " " };
+    let lead = format!("{mark}{glyph} ");
+    let detail_width = if width < 42 {
+        0
+    } else {
+        (width / 3).clamp(12, 36)
+    };
+    let gap = if detail_width == 0 { 0 } else { 2 };
+    let primary_width = width
+        .saturating_sub(lead.chars().count())
+        .saturating_sub(detail_width)
+        .saturating_sub(gap);
+    let primary = fit(&item.primary, primary_width);
+    let detail = if detail_width == 0 {
+        String::new()
+    } else {
+        fit(&item.detail, detail_width)
+    };
+    let pad = width
+        .saturating_sub(lead.chars().count())
+        .saturating_sub(primary.chars().count())
+        .saturating_sub(gap)
+        .saturating_sub(detail.chars().count());
+    let text = Style::default().fg(theme.text).bg(bg);
+    let mut spans = vec![
+        Span::styled(
+            lead,
+            Style::default()
+                .fg(if selected { theme.accent } else { theme.steel })
+                .bg(bg),
+        ),
+        Span::styled(primary, text),
+        Span::styled(" ".repeat(pad + gap), text),
+    ];
+    if detail_width > 0 {
+        spans.push(Span::styled(
+            detail,
+            Style::default().fg(theme.steel).bg(bg),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn draw_address(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {

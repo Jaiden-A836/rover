@@ -83,6 +83,8 @@ pub struct HitMap {
     pub presentation: Option<Rect>,
     /// Help label in the status bar.
     pub help: Option<Rect>,
+    /// Omnibox suggestion rows and the text they submit.
+    pub suggestions: Vec<(Rect, String)>,
     /// The location field is the open prompt.
     pub editing: bool,
     /// Columns from the left of the location field to the prompt text.

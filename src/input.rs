@@ -1,6 +1,6 @@
 //! Keyboard and mouse actions.
 
-use crate::app::{App, Mode, Sidebar};
+use crate::app::{App, Mode, PromptKind, Sidebar};
 use crate::ui::{HitMap, Panel};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -143,12 +143,14 @@ pub enum Action {
     ClearLine,
     /// Move the prompt cursor to a character index.
     PlaceCursor(usize),
+    /// Move the highlighted search suggestion.
+    SuggestMove(i32),
 }
 
 /// Shortcut descriptions used by the help screen.
 pub fn help_lines() -> &'static [(&'static str, &'static str)] {
     &[
-        ("ctrl+l  /", "Search"),
+        ("ctrl+l  /", "Search; down and up pick a suggestion"),
         ("enter", "Activate the selection"),
         ("ctrl+enter", "Open in a new tab, or submit a field"),
         ("esc", "Close overlay, cancel, or stop"),
@@ -185,7 +187,16 @@ pub fn key_action(app: &App, key: KeyEvent) -> Option<Action> {
     if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
         return Some(Action::Quit);
     }
-    if matches!(app.mode, Mode::Prompt(_)) {
+    if let Mode::Prompt(prompt) = &app.mode {
+        if matches!(prompt.kind, PromptKind::Location) {
+            match key.code {
+                KeyCode::Down => return Some(Action::SuggestMove(1)),
+                KeyCode::Up => return Some(Action::SuggestMove(-1)),
+                KeyCode::Tab if !shift => return Some(Action::SuggestMove(1)),
+                KeyCode::BackTab => return Some(Action::SuggestMove(-1)),
+                _ => {}
+            }
+        }
         return prompt_key(key, ctrl);
     }
     match key.code {
@@ -439,6 +450,14 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
                 Some(Panel::Files { .. }) => Some(Action::PickerPick(*index)),
                 Some(Panel::Help) | None => None,
             };
+        }
+    }
+    for (rect, value) in &hits.suggestions {
+        if rect.contains(position) {
+            return Some(Action::OpenLink {
+                url: value.clone(),
+                new_tab,
+            });
         }
     }
     for line in &hits.lines {

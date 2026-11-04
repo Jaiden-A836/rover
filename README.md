@@ -18,6 +18,47 @@ Rover does not ship a rendering engine, a JavaScript engine, or its own TLS stac
 
 Rover does not include a password manager, an account system, telemetry, ads, or an extension store.
 
+## Use Rover
+
+1. Install a browser you want Rover to launch: Brave, Google Chrome, Chromium, Microsoft Edge, or Firefox.
+2. From this repository, build the program:
+
+```bash
+cargo build --release
+```
+
+3. See which browsers Rover can find:
+
+```bash
+./target/release/rover --list-browsers
+```
+
+Each line is `id`, family, name, and executable path.
+
+4. Start Rover:
+
+```bash
+./target/release/rover
+```
+
+Choose a listed id or name with `--browser brave` (or `google-chrome`, `firefox`, and so on). A data directory override is `--data-dir /path/to/rover-data`.
+
+5. Add a browser that was not discovered. Press `o` to open the browser list, press `a`, and enter the full path to the executable. Examples:
+
+```text
+/Applications/Brave Browser.app/Contents/MacOS/Brave Browser
+/usr/bin/firefox
+C:\Program Files\Google\Chrome\Application\chrome.exe
+```
+
+Press Enter on that row to connect. Rover starts a profile it owns under its data directory. It does not attach to a browser you already have open, and it refuses everyday Chrome, Brave, Edge, and Firefox profile folders. Press `p` on a row only when you want a different dedicated profile directory.
+
+6. Open a page. Press `ctrl+l`, type a URL or a search, and press Enter. `j` and `k` move between links and fields. Enter activates the selection. `ctrl+enter` opens a link in a new tab.
+
+7. Press `?` for every shortcut and `q` to quit.
+
+`./target/release/rover --check-browser` launches the selected browser, opens a local test page, prints the version, and exits. That checks the connection without staying in the interface.
+
 ## Support
 
 | Target | Status |

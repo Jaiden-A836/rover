@@ -353,6 +353,9 @@ impl App {
             } else {
                 prompt.buffer.clone()
             };
+            if matches!(prompt.kind, PromptKind::Location) {
+                return shown;
+            }
             return format!("{} {}", prompt.title, shown);
         }
         self.tabs
@@ -493,7 +496,9 @@ impl App {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
             self.set_window_title();
             let loading = self.is_loading();
-            let wait = if loading {
+            let wait = if matches!(self.mode, Mode::Prompt(_)) {
+                Duration::from_millis(500)
+            } else if loading {
                 Duration::from_millis(120)
             } else {
                 Duration::from_secs(2)
@@ -643,6 +648,7 @@ impl App {
                 | Action::ActivateId { .. }
                 | Action::SidebarActivate { .. }
                 | Action::Location
+                | Action::OpenLink { .. }
         );
         if leave_overlay
             && matches!(
@@ -658,6 +664,7 @@ impl App {
         match action {
             Action::Quit => self.quit = true,
             Action::Location => self.prompt_location(),
+            Action::OpenLink { url, new_tab } => self.navigate(url, new_tab),
             Action::Submit => self.submit_prompt(false),
             Action::SubmitForm => self.submit_prompt(true),
             Action::Cancel => self.cancel(),
@@ -891,7 +898,7 @@ impl App {
         } else {
             current
         };
-        self.open_prompt(PromptKind::Location, "Location", buffer);
+        self.open_prompt(PromptKind::Location, "Search", buffer);
     }
 
     fn open_prompt(&mut self, kind: PromptKind, title: &str, buffer: String) {
@@ -1936,7 +1943,7 @@ impl App {
             prompt.cursor += text.chars().count();
             return;
         }
-        self.open_prompt(PromptKind::Location, "Location", text);
+        self.open_prompt(PromptKind::Location, "Search", text);
     }
 
     fn set_window_title(&mut self) {
@@ -2206,7 +2213,8 @@ mod tests {
     #[test]
     fn interface_draws_at_several_terminal_sizes() {
         for (width, height) in [(60, 18), (80, 24), (120, 40), (160, 50)] {
-            let root = std::env::temp_dir().join(format!("rover-size-{}-{}", width, uuid::Uuid::new_v4()));
+            let root =
+                std::env::temp_dir().join(format!("rover-size-{}-{}", width, uuid::Uuid::new_v4()));
             let mut app = App::open(root.clone(), None, false).expect("app");
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
             terminal

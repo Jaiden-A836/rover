@@ -23,10 +23,12 @@ pub enum Tier {
 pub struct FramePlan {
     /// Tab strip.
     pub tabs: Rect,
-    /// Back, forward, reload, and browser controls.
+    /// Back, forward, reload, and the address field.
     pub tools: Rect,
     /// Dedicated address row. Absent when the address sits in the toolbar.
     pub address: Option<Rect>,
+    /// Bookmark strip directly under the address field.
+    pub bookmarks: Rect,
     /// Page, home screen, or overlay.
     pub body: Rect,
     /// Compact status row.
@@ -65,8 +67,8 @@ pub fn plan(area: Rect) -> Option<FramePlan> {
         return None;
     }
     let tier = tier_for(area.width, area.height);
-    let split_address = area.height >= 16 && area.width >= 48;
-    let chrome = if split_address { 3 } else { 2 };
+    // Tabs, then the address bar, then the bookmark strip.
+    let chrome = 3;
     let status_h = 1;
     let body_h = area.height.saturating_sub(chrome + status_h);
     if body_h == 0 {
@@ -84,17 +86,19 @@ pub fn plan(area: Rect) -> Option<FramePlan> {
         width: area.width,
         height: 1,
     };
-    let address = split_address.then_some(Rect {
+    let address = None;
+    let bookmarks = Rect {
         x: area.x,
         y: area.y + 2,
         width: area.width,
         height: 1,
-    });
+    };
     let body_y = area.y + chrome;
     Some(FramePlan {
         tabs,
         tools,
         address,
+        bookmarks,
         body: Rect {
             x: area.x,
             y: body_y,
@@ -159,8 +163,8 @@ pub fn layout_tabs(width: u16, count: usize, active: usize, scroll: usize) -> Ta
             more_after: false,
         };
     }
-    let brand = if width >= 56 { 8 } else { 0 };
-    let newer = 3;
+    let brand = 1;
+    let newer = 5;
     let min_w: u16 = if width < 64 { 10 } else { 16 };
     let max_w: u16 = if width >= 120 { 28 } else { 22 };
     let mut reserved = brand + newer;
@@ -229,12 +233,9 @@ mod tests {
             let plan = plan(area(width, height)).expect("plan");
             assert!(plan.body.height > plan.tabs.height);
             assert_eq!(plan.tabs.width, width);
-            assert_eq!(
-                plan.body.y,
-                plan.address
-                    .map(|row| row.bottom())
-                    .unwrap_or(plan.tools.bottom())
-            );
+            assert!(plan.tabs.bottom() <= plan.tools.y);
+            assert_eq!(plan.bookmarks.y, plan.tools.bottom());
+            assert_eq!(plan.body.y, plan.bookmarks.bottom());
             assert_eq!(plan.status.y + 1, height);
             assert!(plan.body.bottom() <= plan.status.y);
         }

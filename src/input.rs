@@ -12,6 +12,13 @@ pub enum Action {
     Quit,
     /// Edit the location.
     Location,
+    /// Open a URL from the bookmark bar.
+    OpenLink {
+        /// Destination.
+        url: String,
+        /// Open in a new tab.
+        new_tab: bool,
+    },
     /// Accept the current prompt.
     Submit,
     /// Set a field and submit its form.
@@ -141,7 +148,7 @@ pub enum Action {
 /// Shortcut descriptions used by the help screen.
 pub fn help_lines() -> &'static [(&'static str, &'static str)] {
     &[
-        ("ctrl+l  /", "Location"),
+        ("ctrl+l  /", "Search"),
         ("enter", "Activate the selection"),
         ("ctrl+enter", "Open in a new tab, or submit a field"),
         ("esc", "Close overlay, cancel, or stop"),
@@ -371,13 +378,24 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
             let column = position
                 .x
                 .saturating_sub(hits.url.map(|rect| rect.x).unwrap_or(0));
-            let cursor = column.saturating_sub(hits.prompt_origin) as usize;
+            let mut cursor = column.saturating_sub(hits.prompt_origin) as usize;
+            if hits.prompt_caret != u16::MAX && cursor > hits.prompt_caret as usize {
+                cursor = cursor.saturating_sub(1);
+            }
             return Some(Action::PlaceCursor(cursor));
         }
         return Some(Action::Location);
     }
     if contains(hits.browser, position) {
         return Some(Action::Browsers);
+    }
+    for (rect, url) in &hits.bookmark_links {
+        if rect.contains(position) {
+            return Some(Action::OpenLink {
+                url: url.clone(),
+                new_tab,
+            });
+        }
     }
     if contains(hits.tab_earlier, position) {
         return Some(Action::ShiftTabs(-1));
@@ -534,6 +552,7 @@ mod tests {
             url: Some(Rect::new(10, 0, 30, 1)),
             editing: true,
             prompt_origin: 9,
+            prompt_caret: u16::MAX,
             ..HitMap::default()
         };
         let click = event(MouseEventKind::Up(MouseButton::Left), 22, 0);

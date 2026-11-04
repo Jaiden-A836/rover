@@ -1,6 +1,8 @@
 //! Home screen content.
 //!
 //! The wordmark is the word Rover. It is not drawn as a block-letter picture.
+//! Rows are centered by the painter. They are not padded with spaces, because a
+//! background on those spaces becomes a bar from the left edge to mid-screen.
 
 use crate::content::{LineStyle, VisualLine};
 use crate::interaction::InteractiveKind;
@@ -32,77 +34,43 @@ pub fn home_lines(page: HomePage<'_>) -> Vec<VisualLine> {
     let minimal = page.layout == HomeLayout::Minimal;
     let mut body = Vec::new();
     if page.show_logo && !minimal {
-        body.push(paint(
-            &center("Rover", width),
-            LineStyle::Heading(1),
-            None,
-            None,
-        ));
-        body.push(blank());
+        body.push(centered("Rover", LineStyle::Heading(1), None, None));
     }
     if page.show_welcome && !minimal {
-        body.push(paint(
-            &center("Search the web, or open a page you already know.", width),
+        body.push(centered(
+            "Search the web, or open a page you already know.",
             LineStyle::Muted,
             None,
             None,
         ));
-        body.push(blank());
     }
-    let status = if page.connected {
-        format!("{} is connected", page.browser)
-    } else if page.browser.is_empty() {
-        "No browser is connected".to_string()
-    } else {
-        format!("{} is not connected", page.browser)
-    };
-    if !minimal {
-        body.push(paint(&center(&status, width), LineStyle::Muted, None, None));
-        body.push(blank());
+    if !minimal && !page.connected {
+        let status = if page.browser.is_empty() {
+            "No browser is connected".to_string()
+        } else {
+            format!("{} is not connected", page.browser)
+        };
+        body.push(centered(&status, LineStyle::Muted, None, None));
     }
-    body.push(action(
-        width,
-        "Search or enter a URL",
-        "welcome-search",
-        "rover://location",
-    ));
     body.push(blank());
-    body.push(action(
-        width,
-        "Browsers",
-        "welcome-browsers",
-        "rover://browsers",
-    ));
-    body.push(action(
-        width,
-        "Settings",
-        "welcome-settings",
-        "rover://settings",
-    ));
-    body.push(action(width, "Help", "welcome-help", "rover://help"));
+    body.push(search_pill(width));
+    body.push(blank());
+    body.push(action("Browsers", "welcome-browsers", "rover://browsers"));
+    body.push(action("Settings", "welcome-settings", "rover://settings"));
+    body.push(action("Help", "welcome-help", "rover://help"));
     if !minimal && !page.shortcuts.is_empty() {
         body.push(blank());
-        body.push(paint(
-            &center("Shortcuts", width),
-            LineStyle::Heading(2),
-            None,
-            None,
-        ));
+        body.push(centered("Shortcuts", LineStyle::Heading(2), None, None));
         for (index, (title, url)) in page.shortcuts.iter().take(4).enumerate() {
             let label = if title.is_empty() {
                 url.as_str()
             } else {
                 title.as_str()
             };
-            body.push(action(
-                width,
-                label,
-                &format!("welcome-shortcut-{index}"),
-                url,
-            ));
+            body.push(action(label, &format!("welcome-shortcut-{index}"), url));
         }
     }
-    let pad = page.height.saturating_sub(body.len()) / 5;
+    let pad = page.height.saturating_sub(body.len()) / 3;
     let mut lines = Vec::with_capacity(pad + body.len());
     for _ in 0..pad {
         lines.push(blank());
@@ -111,36 +79,59 @@ pub fn home_lines(page: HomePage<'_>) -> Vec<VisualLine> {
     lines
 }
 
-fn action(width: usize, label: &str, id: &str, href: &str) -> VisualLine {
-    paint(
-        &center(&format!("[ {label} ]"), width),
-        LineStyle::Link,
-        Some(id),
-        Some(href),
+fn search_field_width(width: usize) -> usize {
+    let room = width.saturating_sub(4).max(8);
+    let goal = if width >= 90 { 54 } else { 40 };
+    goal.min(room).max(8).min(width.max(8))
+}
+
+fn search_pill(width: usize) -> VisualLine {
+    let field = search_field_width(width);
+    let label = "Search or type a URL";
+    let mut body = format!(" {label}");
+    if body.chars().count() > field {
+        body = body.chars().take(field).collect();
+    }
+    while body.chars().count() < field {
+        body.push(' ');
+    }
+    centered(
+        &body,
+        LineStyle::Control,
+        Some("welcome-search"),
+        Some("rover://location"),
     )
 }
 
-fn paint(text: &str, style: LineStyle, element_id: Option<&str>, href: Option<&str>) -> VisualLine {
+fn action(label: &str, id: &str, href: &str) -> VisualLine {
+    centered(label, LineStyle::Link, Some(id), Some(href))
+}
+
+fn centered(
+    text: &str,
+    style: LineStyle,
+    element_id: Option<&str>,
+    href: Option<&str>,
+) -> VisualLine {
     VisualLine {
         text: text.to_string(),
         style,
         element_id: element_id.map(str::to_string),
         href: href.map(str::to_string),
         kind: element_id.map(|_| InteractiveKind::Link),
+        centered: true,
     }
 }
 
 fn blank() -> VisualLine {
-    paint("", LineStyle::Body, None, None)
-}
-
-fn center(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count >= width {
-        return text.chars().take(width).collect();
+    VisualLine {
+        text: String::new(),
+        style: LineStyle::Body,
+        element_id: None,
+        href: None,
+        kind: None,
+        centered: false,
     }
-    let pad = (width - count) / 2;
-    format!("{empty:pad$}{text}", empty = "", pad = pad)
 }
 
 #[cfg(test)]
@@ -190,7 +181,30 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.text.contains("Search or enter a URL"))
+                .any(|line| line.text.contains("Search or type a URL"))
         );
+    }
+
+    #[test]
+    fn search_field_stays_narrower_than_the_terminal() {
+        let lines = home_lines(HomePage {
+            width: 160,
+            height: 40,
+            show_logo: true,
+            show_welcome: true,
+            layout: HomeLayout::Standard,
+            connected: true,
+            browser: "Brave",
+            shortcuts: &[],
+        });
+        let search = lines
+            .iter()
+            .find(|line| line.href.as_deref() == Some("rover://location"))
+            .expect("search field");
+        assert!(search.centered);
+        assert!(!search.text.contains('╭'));
+        assert!(search.text.contains("Search or type a URL"));
+        assert_eq!(search.text.chars().count(), search_field_width(160));
+        assert!(search.text.chars().count() < 80);
     }
 }

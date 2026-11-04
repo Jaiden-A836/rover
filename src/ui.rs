@@ -47,6 +47,8 @@ pub struct HitMap {
     pub stop: Option<Rect>,
     /// Location field.
     pub url: Option<Rect>,
+    /// Bookmark-bar links as rectangles and URLs.
+    pub bookmark_links: Vec<(Rect, String)>,
     /// Browser name.
     pub browser: Option<Rect>,
     /// Tab strip, including overflow controls.
@@ -85,6 +87,8 @@ pub struct HitMap {
     pub editing: bool,
     /// Columns from the left of the location field to the prompt text.
     pub prompt_origin: u16,
+    /// Character index of the vertical caret. `u16::MAX` means it takes no column.
+    pub prompt_caret: u16,
 }
 
 /// A clickable content row.

@@ -128,6 +128,8 @@ pub struct VisualLine {
     pub href: Option<String>,
     /// Interaction kind.
     pub kind: Option<InteractiveKind>,
+    /// Center this row in the content width. The text itself is not space-padded.
+    pub centered: bool,
 }
 
 /// Paint hint for a visual row.

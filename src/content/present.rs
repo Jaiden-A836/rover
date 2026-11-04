@@ -144,6 +144,7 @@ pub fn layout(content: &PageContent, width: usize, density: Density) -> Vec<Visu
             element_id: None,
             href: None,
             kind: None,
+            centered: false,
         });
     }
     lines
@@ -218,6 +219,7 @@ fn blank() -> VisualLine {
         element_id: None,
         href: None,
         kind: None,
+        centered: false,
     }
 }
 
@@ -238,6 +240,7 @@ fn push_wrapped(
             element_id,
             href,
             kind,
+            centered: false,
         });
         return;
     }
@@ -251,6 +254,7 @@ fn push_wrapped(
             element_id: if first { element_id.clone() } else { None },
             href: if first { href.clone() } else { None },
             kind: if first { kind } else { None },
+            centered: false,
         });
         first = false;
         if next.is_empty() {

@@ -15,7 +15,7 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [dependencies]
-forge-ui = { path = "../forge-ui" }
+forge-ui = { git = "https://github.com/Jaiden-A836/forge-ui", rev = "e0170439ea095b980a7217e2b79cf195656fe4ba" }
 arboard = "3.7.0"
 async-trait = "0.1.92"
 base64 = "0.23.1"

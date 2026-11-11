@@ -5,6 +5,7 @@
 
 use crate::settings::ThemeChoice;
 use crate::terminal::TerminalCaps;
+use forge_tui::theme::{ColorMode, Palette, adapt};
 use ratatui::style::Color;
 
 /// Colors for one frame.
@@ -41,45 +42,34 @@ pub struct Theme {
 }
 
 impl Theme {
+    fn from_palette(p: Palette, truecolor: bool) -> Self {
+        Self {
+            colored: true,
+            truecolor,
+            bg: p.background,
+            panel: p.surface_raised,
+            field: p.surface,
+            border: p.border,
+            text: p.text_primary,
+            muted: p.muted,
+            steel: p.code,
+            accent: p.accent,
+            rust: p.accent2,
+            danger: p.err,
+            ok: p.ok,
+            warn: p.warn,
+        }
+    }
+
     /// Resolve the configured theme against the terminal.
     pub fn resolve(choice: ThemeChoice, caps: &TerminalCaps) -> Self {
         if !caps.color || choice == ThemeChoice::Terminal {
             return Self::plain();
         }
         if caps.truecolor {
-            Self {
-                colored: true,
-                truecolor: true,
-                bg: Color::Rgb(0x17, 0x1B, 0x21),
-                panel: Color::Rgb(0x34, 0x3B, 0x46),
-                field: Color::Rgb(0x22, 0x27, 0x2F),
-                border: Color::Rgb(0x48, 0x51, 0x5D),
-                text: Color::Rgb(0xE5, 0xE8, 0xEE),
-                muted: Color::Rgb(0xA5, 0xAD, 0xB9),
-                steel: Color::Rgb(0x8F, 0x9C, 0xAC),
-                accent: Color::Rgb(0xD9, 0x78, 0x39),
-                rust: Color::Rgb(0xA9, 0x4E, 0x3B),
-                danger: Color::Rgb(0xD1, 0x7B, 0x70),
-                ok: Color::Rgb(0x79, 0xB8, 0x9B),
-                warn: Color::Rgb(0xD5, 0xA1, 0x5F),
-            }
+            Self::from_palette(Palette::default(), true)
         } else {
-            Self {
-                colored: true,
-                truecolor: false,
-                bg: Color::Indexed(234),
-                panel: Color::Indexed(238),
-                field: Color::Indexed(236),
-                border: Color::Indexed(240),
-                text: Color::Indexed(255),
-                muted: Color::Indexed(248),
-                steel: Color::Indexed(246),
-                accent: Color::Indexed(172),
-                rust: Color::Indexed(131),
-                danger: Color::Indexed(174),
-                ok: Color::Indexed(108),
-                warn: Color::Indexed(179),
-            }
+            Self::from_palette(adapt(Palette::default(), ColorMode::Ansi256), false)
         }
     }
 

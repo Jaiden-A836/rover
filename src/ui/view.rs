@@ -1009,7 +1009,11 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     } else {
         "Offline".to_string()
     };
-    let message = app.error.clone().unwrap_or_else(|| app.status.clone());
+    let message = if app.dock_placed {
+        String::new()
+    } else {
+        app.error.clone().unwrap_or_else(|| app.status.clone())
+    };
     let presentation = match app.presentation {
         Presentation::Document => {
             let graphics = app.graphics.label();

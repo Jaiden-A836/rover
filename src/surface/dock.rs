@@ -95,11 +95,12 @@ pub fn map_cells(grid: &Grid, cells: Cells) -> Span {
 ///
 /// Rover's tabs, address bar, and status row stay clickable even when the
 /// text-grid origin is a few pixels high.
-pub fn contain_page(mut frame: Span, window: Span, grid: &Grid, cells: Cells) -> Span {
-    let top_gap = title_inset() + f64::from(cells.y.max(1)) * grid.cell_height.max(1.0);
-    let bottom_gap = grid.cell_height.max(8.0);
-    let min_y = window.y + top_gap;
-    let max_bottom = window.y + window.height - bottom_gap;
+pub fn contain_page(mut frame: Span, window: Span, grid: &Grid, rows: u16) -> Span {
+    // Rows 0–2 are the tabs, address bar, and bookmarks. The last row is status.
+    let pad = 5.0;
+    let min_y = grid.origin_y + 3.0 * grid.cell_height + pad;
+    let status_top = grid.origin_y + f64::from(rows.saturating_sub(1)) * grid.cell_height;
+    let max_bottom = status_top.min(window.y + window.height) - pad;
     if frame.y < min_y {
         frame.height -= min_y - frame.y;
         frame.y = min_y;
@@ -146,16 +147,70 @@ pub fn grid_for(reports: &Reports, cols: u16, rows: u16, window: Option<Span>) -
     let cell = reports
         .cell
         .filter(|(width, height)| sane_cell(*width, *height));
-    if let Some((width, height)) = cell {
-        if let Some(grid) = grid_from_origin(reports.text_origin, window, width, height, cols, rows)
-        {
-            return Some(grid);
-        }
-        if let Some(grid) = fit_window(window, width, height, cols, rows) {
-            return Some(grid);
+    if let Some(window) = window {
+        if let Some(seated) = seat_grid(window, cols, rows, cell) {
+            if let Some((x, y)) = reports.text_origin {
+                // Use a reported origin only when it does not pull the page up
+                // over the address bar and bookmarks.
+                if y + 2.0 >= seated.origin_y {
+                    return Some(Grid {
+                        origin_x: x,
+                        origin_y: y,
+                        cell_width: seated.cell_width,
+                        cell_height: seated.cell_height,
+                    });
+                }
+            }
+            return Some(seated);
         }
     }
-    implied_grid(window?, cols, rows)
+    let (Some((x, y)), Some((width, height))) = (reports.text_origin, cell) else {
+        return None;
+    };
+    Some(Grid {
+        origin_x: x,
+        origin_y: y,
+        cell_width: width,
+        cell_height: height,
+    })
+}
+
+/// Put the cell grid on the bottom of the window, under the title bar.
+///
+/// The spare height is the title bar and toolbar. Shrinking the cell to fill
+/// that spare makes three rows shorter than the tabs, address bar, and
+/// bookmarks, so the page covers them.
+fn seat_grid(window: Span, cols: u16, rows: u16, cell: Option<(f64, f64)>) -> Option<Grid> {
+    let cols_f = f64::from(cols);
+    let rows_f = f64::from(rows);
+    let (mut cell_width, mut cell_height) = cell.unwrap_or((
+        window.width / cols_f,
+        (window.height - title_inset()).max(1.0) / rows_f,
+    ));
+    // A missed retina scale makes the reported grid about twice the window.
+    if cell_width * cols_f > window.width * 1.5 {
+        cell_width = window.width / cols_f;
+    }
+    if cell_height * rows_f > window.height * 1.5 {
+        cell_height = (window.height - title_inset()).max(1.0) / rows_f;
+    }
+    if !sane_cell(cell_width, cell_height) {
+        return None;
+    }
+    let text_width = cell_width * cols_f;
+    let text_height = cell_height * rows_f;
+    let extra_w = window.width - text_width;
+    let extra_h = window.height - text_height;
+    // A few pixels of overlap is rounding. A much larger window is an editor.
+    if extra_w < -16.0 || extra_h < -16.0 || extra_w > 180.0 || extra_h > 220.0 {
+        return None;
+    }
+    Some(Grid {
+        origin_x: window.x + extra_w.max(0.0) / 2.0,
+        origin_y: window.y + extra_h.max(0.0),
+        cell_width,
+        cell_height,
+    })
 }
 
 /// Read xterm window reports once. Empty when stdout is not a terminal.
@@ -327,82 +382,6 @@ fn pixel_scale(reports: &Reports, window: Option<Span>, cols: u16) -> f64 {
 
 fn point_distance(origin: (f64, f64), window: Span) -> f64 {
     (origin.0 - window.x).abs() + (origin.1 - window.y).abs()
-}
-
-fn grid_from_origin(
-    origin: Option<(f64, f64)>,
-    window: Option<Span>,
-    cell_width: f64,
-    cell_height: f64,
-    cols: u16,
-    rows: u16,
-) -> Option<Grid> {
-    let (x, y) = origin?;
-    if let Some(window) = window {
-        let same = (x - window.x).abs() < 4.0 && (y - window.y).abs() < 4.0;
-        if same {
-            return fit_window(Some(window), cell_width, cell_height, cols, rows);
-        }
-    }
-    Some(Grid {
-        origin_x: x,
-        origin_y: y,
-        cell_width,
-        cell_height,
-    })
-}
-
-fn fit_window(
-    window: Option<Span>,
-    cell_width: f64,
-    cell_height: f64,
-    cols: u16,
-    rows: u16,
-) -> Option<Grid> {
-    let window = window?;
-    let extra_w = window.width - cell_width * f64::from(cols);
-    let extra_h = window.height - cell_height * f64::from(rows);
-    if !(-8.0..160.0).contains(&extra_w) || !(-8.0..180.0).contains(&extra_h) {
-        return None;
-    }
-    let origin_x = window.x + extra_w.max(0.0) / 2.0;
-    let origin_y = if extra_h > extra_w + 6.0 {
-        window.y + extra_h.max(0.0)
-    } else {
-        window.y + extra_h.max(0.0) / 2.0
-    };
-    Some(Grid {
-        origin_x,
-        origin_y,
-        cell_width,
-        cell_height,
-    })
-}
-
-fn implied_grid(window: Span, cols: u16, rows: u16) -> Option<Grid> {
-    let cell_width = window.width / f64::from(cols);
-    let cell_height = window.height / f64::from(rows);
-    if !sane_cell(cell_width, cell_height) {
-        return None;
-    }
-    // The text grid starts under the title bar. The console client rect on
-    // Windows is already the grid, so that inset stays zero there.
-    let title = title_inset();
-    let fitted = (window.height - title) / f64::from(rows);
-    if title > 0.0 && sane_cell(cell_width, fitted) {
-        return Some(Grid {
-            origin_x: window.x,
-            origin_y: window.y + title,
-            cell_width,
-            cell_height: fitted,
-        });
-    }
-    Some(Grid {
-        origin_x: window.x,
-        origin_y: window.y,
-        cell_width,
-        cell_height,
-    })
 }
 
 fn title_inset() -> f64 {
@@ -947,10 +926,10 @@ mod tests {
             height: 28,
         };
         let frame = map_cells(&grid, cells);
-        let kept = contain_page(frame, window, &grid, cells);
-        let top = window.y + title_inset() + 3.0 * 18.0;
-        assert!(kept.y >= top - 0.1);
-        assert!(kept.y + kept.height <= window.y + window.height - 18.0 + 0.1);
+        let kept = contain_page(frame, window, &grid, 32);
+        let top = grid.origin_y + 3.0 * 18.0;
+        assert!(kept.y >= top);
+        assert!(kept.y + kept.height <= grid.origin_y + 31.0 * 18.0);
     }
 
     #[test]
@@ -1024,6 +1003,39 @@ mod tests {
         assert!((grid.cell_height - 18.0).abs() < 0.1);
         assert!((grid.origin_x - 100.0).abs() < 0.1);
         assert!((grid.origin_y - 140.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_tall_title_bar_does_not_shrink_text_rows() {
+        let cell = 18.0;
+        let rows = 40u16;
+        let title = 64.0;
+        let window = Span {
+            x: 0.0,
+            y: 100.0,
+            width: 800.0,
+            height: title + cell * f64::from(rows),
+        };
+        let reports = Reports {
+            text_origin: None,
+            text_size: None,
+            cell: Some((8.0, cell)),
+        };
+        let grid = grid_for(&reports, 100, rows, Some(window)).expect("grid");
+        assert!((grid.cell_height - cell).abs() < 0.1);
+        assert!((grid.origin_y - (window.y + title)).abs() < 1.0);
+        let frame = map_cells(
+            &grid,
+            Cells {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: rows,
+            },
+        );
+        let kept = contain_page(frame, window, &grid, rows);
+        assert!(kept.y >= grid.origin_y + 3.0 * cell);
+        assert!(kept.y + kept.height <= grid.origin_y + f64::from(rows - 1) * cell);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use crate::settings::ThemeChoice;
 use crate::terminal::TerminalCaps;
-use forge_tui::theme::{ColorMode, Palette, adapt};
+use forge_ui::theme::{ColorMode, Palette, adapt};
 use ratatui::style::Color;
 
 /// Colors for one frame.

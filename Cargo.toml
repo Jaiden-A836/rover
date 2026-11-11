@@ -15,7 +15,7 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [dependencies]
-forge-tui = { path = "../forge-tui" }
+forge-ui = { path = "../forge-ui" }
 arboard = "3.7.0"
 async-trait = "0.1.92"
 base64 = "0.23.1"

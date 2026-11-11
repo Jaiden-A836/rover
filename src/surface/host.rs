@@ -49,6 +49,9 @@ pub fn launch(startup: Startup) -> Result<(), RoverError> {
     init_platform()?;
     let dir = super::prepare(startup.data_dir.as_deref())?;
     let _ = std::fs::create_dir_all(dir.join("webview"));
+    // WebKit writes layer warnings to stderr. In the terminal those lines
+    // paint over the tab strip.
+    quiet_stderr(&dir.join("webview.log"));
     let mut builder = EventLoopBuilder::<SurfaceCommand>::with_user_event();
     let mut event_loop = builder.build();
     prepare_loop(&mut event_loop);
@@ -482,7 +485,7 @@ impl Host {
         }
         let mut frame = dock::map_cells(&grid, dock.cells);
         if let Some(window) = window {
-            frame = dock::contain_page(frame, window.frame, &grid, dock.cells);
+            frame = dock::contain_page(frame, window.frame, &grid, dock.rows);
         }
         if frame.width < 2.0 || frame.height < 2.0 {
             self.hide_page();
@@ -711,6 +714,9 @@ fn prepare_page_window(window: &Window) {
             let ns = &*ptr;
             ns.setHasShadow(false);
             ns.setMovable(false);
+            if let Some(content) = ns.contentView() {
+                content.setClipsToBounds(true);
+            }
             ns.setHidesOnDeactivate(false);
             ns.setCollectionBehavior(NSWindowCollectionBehavior::IgnoresCycle);
             ns.setLevel(0);
@@ -895,6 +901,29 @@ fn ns_string(value: &objc2_foundation::NSString) -> String {
         return String::new();
     }
     unsafe { std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+}
+
+fn quiet_stderr(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return;
+        };
+        // SAFETY: `file` is an open descriptor, and STDERR_FILENO is this process's
+        // standard error. dup2 redirects it for the rest of the process.
+        unsafe {
+            libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn init_platform() -> Result<(), RoverError> {

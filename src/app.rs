@@ -1864,7 +1864,9 @@ impl App {
             self.error = Some(error);
         } else {
             self.error = None;
-            self.status = state.url;
+            if self.surface.is_none() {
+                self.status = state.url;
+            }
         }
     }
 
@@ -2552,10 +2554,14 @@ impl App {
             let _ = self.store.save_session(&self.tabs.session_snapshot());
         }
         if loading {
-            self.status = format!("Loading {url}");
+            if self.surface.is_none() {
+                self.status = format!("Loading {url}");
+            }
         } else {
             self.error = None;
-            self.status = url;
+            if self.surface.is_none() {
+                self.status = url;
+            }
         }
     }
 }

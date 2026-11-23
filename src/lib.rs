@@ -21,7 +21,6 @@ pub mod security;
 pub mod settings;
 pub mod storage;
 pub mod suggest;
-pub mod surface;
 pub mod tabs;
 pub mod terminal;
 pub mod ui;

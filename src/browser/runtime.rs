@@ -9,7 +9,7 @@ use crate::content::PageContent;
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::Interaction;
-use crate::media::{self, PageFrame};
+use crate::media;
 use image::DynamicImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -85,25 +85,6 @@ pub enum EngineCommand {
         /// Pixel delta.
         delta_y: i32,
     },
-    /// Capture a screenshot.
-    Screenshot {
-        /// Rover tab id.
-        tab: String,
-    },
-    /// Click the rendered page.
-    ViewportClick {
-        /// Rover tab id.
-        tab: String,
-        /// CSS x.
-        x: u32,
-        /// CSS y.
-        y: u32,
-    },
-    /// Show the browser window.
-    ShowWindow {
-        /// Rover tab id.
-        tab: String,
-    },
     /// Load images referenced by the current page.
     FetchImages {
         /// Rover tab id.
@@ -163,13 +144,6 @@ pub enum EngineEvent {
         state: PageState,
         /// Extracted content.
         content: PageContent,
-    },
-    /// A rendered viewport.
-    Viewport {
-        /// Rover tab id.
-        tab: String,
-        /// Decoded page.
-        frame: PageFrame,
     },
     /// Pixels for one extracted image.
     ImageReady {
@@ -370,38 +344,6 @@ async fn dispatch(
             let target = target_of(tabs, &tab)?;
             adapter.scroll(&target, delta_y).await?;
             publish_page(adapter, &target, &tab, events).await?;
-        }
-        EngineCommand::Screenshot { tab } => {
-            let target = target_of(tabs, &tab)?;
-            let shot = adapter.screenshot(&target).await?;
-            let css_width = shot.css_width;
-            let css_height = shot.css_height;
-            let png = shot.png;
-            let decoded = tokio::task::spawn_blocking(move || media::decode_viewport(&png)).await;
-            let event = match decoded {
-                Ok(Ok(image)) => EngineEvent::Viewport {
-                    tab,
-                    frame: PageFrame {
-                        image: Arc::new(image),
-                        css_width,
-                        css_height,
-                        generation: 0,
-                    },
-                },
-                Ok(Err(message)) => EngineEvent::Failed { message },
-                Err(_) => EngineEvent::Failed {
-                    message: "the page capture stopped".into(),
-                },
-            };
-            let _ = events.send(event);
-        }
-        EngineCommand::ViewportClick { tab, x, y } => {
-            let target = target_of(tabs, &tab)?;
-            adapter.click_viewport(&target, x, y).await?;
-        }
-        EngineCommand::ShowWindow { tab } => {
-            let target = target_of(tabs, &tab)?;
-            adapter.show_window(&target).await?;
         }
         EngineCommand::FetchImages { tab, images } => {
             let target = target_of(tabs, &tab)?;

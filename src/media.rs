@@ -13,8 +13,6 @@ use std::sync::Arc;
 pub const MAX_BYTES: usize = 3_000_000;
 /// Longest edge after decoding an inline image, in pixels.
 const MAX_EDGE: u32 = 640;
-/// Longest edge for a browser viewport capture.
-const VIEWPORT_EDGE: u32 = 1920;
 /// Cached bitmaps. Each one is already limited to [`MAX_EDGE`].
 const CACHE_CAP: usize = 16;
 
@@ -82,27 +80,9 @@ impl ImageCache {
     }
 }
 
-/// One captured browser viewport.
-#[derive(Clone, Debug)]
-pub struct PageFrame {
-    /// Rendered page.
-    pub image: Arc<DynamicImage>,
-    /// CSS viewport width. Clicks use this, not the bitmap width.
-    pub css_width: u32,
-    /// CSS viewport height.
-    pub css_height: u32,
-    /// Changes whenever a new capture replaces the picture.
-    pub generation: u64,
-}
-
 /// Decode a browser or network payload into a bounded bitmap.
 pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     decode_edge(bytes, MAX_EDGE)
-}
-
-/// Decode a viewport screenshot without shrinking it to an inline-image size.
-pub fn decode_viewport(bytes: &[u8]) -> Result<DynamicImage, String> {
-    decode_edge(bytes, VIEWPORT_EDGE)
 }
 
 fn decode_edge(bytes: &[u8], max_edge: u32) -> Result<DynamicImage, String> {
@@ -226,8 +206,6 @@ mod tests {
         let image = decode(&png(2000, 1000, Rgba([10, 20, 30, 255]))).unwrap();
         assert!(image.width() <= MAX_EDGE);
         assert!(image.height() <= MAX_EDGE);
-        let viewport = decode_viewport(&png(80, 40, Rgba([255, 0, 0, 255]))).unwrap();
-        assert_eq!((viewport.width(), viewport.height()), (80, 40));
         assert!(image.width() > image.height());
     }
 

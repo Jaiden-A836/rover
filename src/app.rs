@@ -22,7 +22,6 @@ use crate::settings::{
 };
 use crate::storage::{self, JsonStore};
 use crate::suggest::{self, Suggestion};
-use crate::surface::{self, SurfaceCommand, SurfaceEvent, SurfaceHandle};
 use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
 use crate::ui::{self, HitMap, HomePage, home_lines};
@@ -52,17 +51,6 @@ pub enum Sidebar {
     History,
     /// Downloads.
     Downloads,
-}
-
-/// How the active page is presented.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Presentation {
-    /// Extracted text.
-    Document,
-    /// Browser screenshot.
-    Screenshot,
-    /// The page drawn in the terminal's browsing area.
-    Native,
 }
 
 /// What the interface is focused on.
@@ -174,8 +162,6 @@ pub struct App {
     pub mode: Mode,
     /// Sidebar.
     pub sidebar: Sidebar,
-    /// Presentation.
-    pub presentation: Presentation,
     /// Status text.
     pub status: String,
     /// Error text.
@@ -206,10 +192,6 @@ pub struct App {
     pub(crate) images: ImageCache,
     /// Active terminal graphics protocol.
     pub(crate) graphics: crate::ui::graphics::Graphics,
-    /// A viewport capture is already queued.
-    frame_pending: bool,
-    /// Increments for each installed capture.
-    frame_seq: u64,
     /// Content width from the last frame.
     pub content_width: u16,
     /// Content height from the last frame.
@@ -228,7 +210,6 @@ pub struct App {
     reopen_url: Option<String>,
     startup_done: bool,
     engine: Option<EngineHandle>,
-    surface: Option<SurfaceHandle>,
     press: Option<Press>,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
@@ -237,11 +218,6 @@ pub struct App {
     last_title: String,
     pub(crate) term_cols: u16,
     pub(crate) term_rows: u16,
-    reports: surface::Reports,
-    dock_stamp: Option<(bool, u16, u16, u16, u16, u16, u16)>,
-    pub(crate) dock_placed: bool,
-    pub(crate) dock_detail: String,
-    pub(crate) page_paused: bool,
 }
 
 struct WallpaperCache {
@@ -309,7 +285,6 @@ impl App {
             downloads,
             mode: Mode::Browse,
             sidebar,
-            presentation: Presentation::Document,
             status: "Enter a URL or a search.".into(),
             error: None,
             capabilities: Capabilities::none(),
@@ -328,8 +303,6 @@ impl App {
             caps,
             images: ImageCache::default(),
             graphics: crate::ui::graphics::Graphics::text(),
-            frame_pending: false,
-            frame_seq: 0,
             content_width: 80,
             content_height: 24,
             settings_index: 0,
@@ -341,7 +314,6 @@ impl App {
             reopen_url: None,
             startup_done: false,
             engine: None,
-            surface: None,
             press: None,
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
@@ -350,11 +322,6 @@ impl App {
             last_title: String::new(),
             term_cols: 80,
             term_rows: 24,
-            reports: surface::Reports::default(),
-            dock_stamp: None,
-            dock_placed: false,
-            dock_detail: String::new(),
-            page_paused: false,
         };
         if launch {
             app.engine = Some(EngineHandle::spawn());
@@ -444,10 +411,6 @@ impl App {
             SettingKey::SearchTemplate => self.settings.general.search_template.clone(),
             SettingKey::Homepage => self.settings.general.homepage.clone(),
             SettingKey::Startup => format!("{:?}", self.settings.general.startup).to_lowercase(),
-            SettingKey::RenderEngine => {
-                let engine = surface::select_engine(&self.settings.general.render_engine);
-                format!("{}  {}", engine.name, engine.id)
-            }
             SettingKey::DefaultBrowser => self
                 .settings
                 .general
@@ -529,11 +492,9 @@ impl App {
         let mut terminal = setup_terminal()?;
         let _guard = TerminalGuard;
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
-        self.reports = surface::probe_reports();
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
-            self.sync_dock();
             self.set_window_title();
             let loading = self.is_loading();
             let wait = if matches!(self.mode, Mode::Prompt(_)) || loading {
@@ -543,11 +504,9 @@ impl App {
             };
             let wake = {
                 let engine = &mut self.engine;
-                let surface = &mut self.surface;
                 tokio::select! {
                     event = events.next() => Wake::Terminal(event),
                     engine = recv_engine(engine) => Wake::Engine(engine),
-                    surface = recv_surface(surface) => Wake::Surface(surface),
                     _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
             };
@@ -556,8 +515,6 @@ impl App {
                 Wake::Terminal(_) => {}
                 Wake::Engine(Some(event)) => self.on_engine(event),
                 Wake::Engine(None) => {}
-                Wake::Surface(Some(event)) => self.on_surface(event),
-                Wake::Surface(None) => {}
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
                     if self.connected && (!loading || self.tick % 16 == 0) {
@@ -718,7 +675,6 @@ impl App {
             Action::PrevTab => self.cycle_tab(-1),
             Action::SelectTab(index) => {
                 self.tabs.select(index);
-                self.sync_surface_tab();
             }
             Action::ShiftTabs(delta) => self.cycle_tab(delta),
             Action::Move(delta) => self.move_selection(delta),
@@ -745,7 +701,6 @@ impl App {
                 self.sidebar_index = 0;
             }
             Action::Bookmark => self.bookmark_current(),
-            Action::Presentation => self.cycle_presentation(),
             Action::Copy => self.copy_selection(),
             Action::Reconnect => self.launch_selected(),
             Action::SettingMove(delta) => {
@@ -805,7 +760,6 @@ impl App {
             Action::ClearLine => self.clear_prompt(),
             Action::PlaceCursor(cursor) => self.place_cursor(cursor),
             Action::SuggestMove(delta) => self.move_suggestion(delta),
-            Action::ViewportClick { x, y } => self.click_viewport(x, y),
         }
     }
 
@@ -836,7 +790,6 @@ impl App {
             }
             EngineEvent::Failed { message } => {
                 self.connecting = false;
-                self.frame_pending = false;
                 self.fail(message);
             }
             EngineEvent::Disconnected => {
@@ -856,7 +809,6 @@ impl App {
                 state,
                 content,
             } => self.install_page(tab, state, content),
-            EngineEvent::Viewport { tab, frame } => self.install_viewport(tab, frame),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::Download { update } => {
                 self.downloads.upsert(update);
@@ -915,10 +867,6 @@ impl App {
         let url = match location {
             Location::Url(url) | Location::Search { url, .. } => url,
         };
-        if self.surface.is_some() {
-            self.navigate_surface(url, new_tab);
-            return;
-        }
         if !self.connected && !self.connecting {
             self.fail("No browser is connected.".into());
             return;
@@ -1059,15 +1007,6 @@ impl App {
     }
 
     fn launch_selected(&mut self) {
-        if self.surface.is_some() {
-            let engine = surface::select_engine(&self.settings.general.render_engine);
-            self.status = format!(
-                "Installed browsers are not embedded. Rover renders with {} in its own window.",
-                engine.name
-            );
-            self.mode = Mode::Browse;
-            return;
-        }
         let Some(browser) = self.selected_browser().cloned() else {
             self.fail("No browser is selected.".into());
             return;
@@ -1187,16 +1126,6 @@ impl App {
             };
             return;
         }
-        if self.surface.is_some() {
-            self.with_surface_tab(|id| {
-                if back {
-                    SurfaceCommand::Back { id }
-                } else {
-                    SurfaceCommand::Forward { id }
-                }
-            });
-            return;
-        }
         self.with_tab(|id| {
             if back {
                 EngineCommand::Back { tab: id }
@@ -1218,10 +1147,6 @@ impl App {
             return;
         }
         let id = tab.id.clone();
-        if self.surface.is_some() {
-            self.send_surface(SurfaceCommand::Close { id });
-            return;
-        }
         self.send(EngineCommand::CloseTab { tab: id });
     }
 
@@ -1232,10 +1157,6 @@ impl App {
         }
         let next = (self.tabs.active as i32 + delta).rem_euclid(len) as usize;
         self.tabs.select(next);
-        self.sync_surface_tab();
-        if self.surface.is_some() {
-            return;
-        }
         if let Some(tab) = self.tabs.current() {
             if !tab.is_local() {
                 let id = tab.id.clone();
@@ -1265,21 +1186,6 @@ impl App {
     }
 
     fn scroll_lines(&mut self, delta: i32) {
-        if matches!(self.presentation, Presentation::Screenshot) {
-            let Some(tab) = self.tabs.current() else {
-                return;
-            };
-            if !tab.is_local() {
-                let id = tab.id.clone();
-                self.send(EngineCommand::Scroll {
-                    tab: id,
-                    delta_y: delta.saturating_mul(140),
-                });
-                self.frame_pending = false;
-                self.request_frame();
-                return;
-            }
-        }
         let height = self.content_height.max(1);
         let len = self.page_lines().len() as i32;
         let Some(tab) = self.tabs.current_mut() else {
@@ -1353,8 +1259,7 @@ impl App {
                 );
             }
             InteractiveKind::File => {
-                self.status =
-                    "File uploads need the browser window. Press f2 until the window opens.".into();
+                self.status = "File uploads are not supported in the terminal.".into();
             }
             InteractiveKind::Button => self.interact(Interaction::Activate { element_id }),
         }
@@ -1394,28 +1299,6 @@ impl App {
             }
             Err(err) => self.fail(err.to_string()),
         }
-    }
-
-    fn cycle_presentation(&mut self) {
-        if self.surface.is_some() {
-            if self.presentation == Presentation::Native {
-                self.page_paused = !self.page_paused;
-                self.dock_stamp = None;
-                self.status = if self.page_paused {
-                    "Page hidden. Press f2 to show it again.".into()
-                } else {
-                    "The page is in the browsing area.".into()
-                };
-                return;
-            }
-            self.page_paused = false;
-            self.dock_stamp = None;
-            self.presentation = Presentation::Native;
-            self.status = "The page is in the browsing area.".into();
-            return;
-        }
-        self.presentation = Presentation::Document;
-        self.status = "The page stays in the terminal.".into();
     }
 
     fn copy_selection(&mut self) {
@@ -1463,7 +1346,6 @@ impl App {
                 self.settings.general.startup =
                     cycle_startup(self.settings.general.startup, forward);
             }
-            SettingKey::RenderEngine => self.cycle_render_engine(forward),
             SettingKey::DefaultBrowser => self.cycle_default_browser(forward),
             SettingKey::History => self.settings.privacy.history_enabled ^= true,
             SettingKey::ClearCookies => self.settings.privacy.clear_cookies_on_exit ^= true,
@@ -1806,7 +1688,6 @@ impl App {
             scroll: 0,
             selected: 0,
             preview: None,
-            frame: None,
             error: None,
         };
         self.tabs.open_browser_tab(tab);
@@ -1845,7 +1726,6 @@ impl App {
                 tab.scroll = 0;
                 tab.selected = 0;
                 tab.preview = None;
-                tab.frame = None;
             }
         }
         if !self.settings.privacy.private_session {
@@ -1864,9 +1744,7 @@ impl App {
             self.error = Some(error);
         } else {
             self.error = None;
-            if self.surface.is_none() {
-                self.status = state.url;
-            }
+            self.status = state.url;
         }
     }
 
@@ -1920,43 +1798,6 @@ impl App {
             return;
         }
         self.images.insert_failed(&src, message);
-    }
-
-    fn request_frame(&mut self) {
-        if self.frame_pending || !matches!(self.presentation, Presentation::Screenshot) {
-            return;
-        }
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        if tab.is_local() || !self.connected {
-            return;
-        }
-        let id = tab.id.clone();
-        self.frame_pending = true;
-        self.send(EngineCommand::Screenshot { tab: id });
-    }
-
-    fn install_viewport(&mut self, id: String, mut frame: crate::media::PageFrame) {
-        self.frame_pending = false;
-        self.frame_seq = self.frame_seq.wrapping_add(1);
-        frame.generation = self.frame_seq;
-        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
-            tab.frame = Some(frame);
-        }
-    }
-
-    fn click_viewport(&mut self, x: u32, y: u32) {
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        if tab.is_local() {
-            return;
-        }
-        let id = tab.id.clone();
-        self.send(EngineCommand::ViewportClick { tab: id, x, y });
-        self.frame_pending = false;
-        self.request_frame();
     }
 
     fn with_tab(&mut self, command: impl FnOnce(String) -> EngineCommand) {
@@ -2214,375 +2055,35 @@ impl App {
 
     async fn shutdown(&mut self) {
         if self.settings.privacy.clear_cookies_on_exit && self.connected {
-            if self.surface.is_some() {
-                self.send_surface(SurfaceCommand::ClearData);
-            } else {
-                self.send(EngineCommand::ClearCookies);
-            }
+            self.send(EngineCommand::ClearCookies);
             tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-        if self.surface.is_some() {
-            self.send_surface(SurfaceCommand::Shutdown);
-            return;
         }
         self.send(EngineCommand::Shutdown);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    pub(crate) fn attach_surface(
-        &mut self,
-        proxy: tao::event_loop::EventLoopProxy<SurfaceCommand>,
-        incoming: std::sync::mpsc::Receiver<SurfaceEvent>,
-    ) {
-        let download = self
-            .settings
-            .browser
-            .download_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.store.download_dir());
-        let engine = surface::select_engine(&self.settings.general.render_engine);
-        self.settings.general.render_engine = engine.id.to_string();
-        self.browser_name = engine.name.to_string();
-        self.connecting = true;
-        self.presentation = Presentation::Native;
-        self.status = "Starting the Rover window.".into();
-        self.surface = Some(surface::attach(proxy, incoming));
-        self.send_surface(SurfaceCommand::Configure {
-            download_dir: download,
-            incognito: self.settings.privacy.private_session,
-        });
-    }
-
-    fn navigate_surface(&mut self, url: String, new_tab: bool) {
-        let replace = self.tabs.current().is_some_and(Tab::is_local);
-        if new_tab || replace {
-            self.open_surface_tab(Some(url));
-            return;
-        }
-        let Some(tab) = self.tabs.current() else {
-            self.open_surface_tab(Some(url));
-            return;
-        };
-        let id = tab.id.clone();
-        if let Some(tab) = self.tabs.current_mut() {
-            tab.loading = true;
-            tab.url = url.clone();
-        }
-        self.send_surface(SurfaceCommand::Navigate { id, url });
-    }
-
-    fn open_surface_tab(&mut self, url: Option<String>) {
-        let id = uuid::Uuid::new_v4().to_string();
-        let url = url.unwrap_or_else(|| "about:blank".into());
-        self.send_surface(SurfaceCommand::Open { id, url });
-    }
-
     fn new_tab(&mut self) {
-        if self.surface.is_some() {
-            self.open_surface_tab(None);
-            return;
-        }
         self.send(EngineCommand::NewTab { url: None });
     }
 
     fn reload_tab(&mut self) {
-        if self.surface.is_some() {
-            self.with_surface_tab(|id| SurfaceCommand::Reload { id });
-            return;
-        }
         self.with_tab(|id| EngineCommand::Reload { tab: id });
     }
 
     fn stop_tab(&mut self) {
-        if self.surface.is_some() {
-            self.with_surface_tab(|id| SurfaceCommand::Stop { id });
-            return;
-        }
         self.with_tab(|id| EngineCommand::Stop { tab: id });
-    }
-
-    fn with_surface_tab(&mut self, command: impl FnOnce(String) -> SurfaceCommand) {
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        if tab.is_local() {
-            return;
-        }
-        let id = tab.id.clone();
-        self.send_surface(command(id));
-    }
-
-    fn sync_surface_tab(&mut self) {
-        if self.surface.is_none() {
-            return;
-        }
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        if tab.is_local() {
-            self.send_surface(SurfaceCommand::SetVisible(false));
-            return;
-        }
-        let id = tab.id.clone();
-        self.send_surface(SurfaceCommand::Activate { id });
-    }
-
-    fn sync_dock(&mut self) {
-        if self.surface.is_none() {
-            return;
-        }
-        let show = matches!(self.presentation, Presentation::Native)
-            && !self.page_paused
-            && matches!(self.mode, Mode::Browse)
-            && self.tabs.current().is_some_and(|tab| !tab.is_local());
-        let mut area = self.hits.content.unwrap_or_default();
-        // Tabs, the address bar, and the status row stay outside the page.
-        if area.y < 3 {
-            let shift = 3 - area.y;
-            area.y = 3;
-            area.height = area.height.saturating_sub(shift);
-        }
-        if area.y + area.height >= self.term_rows {
-            area.height = self.term_rows.saturating_sub(area.y.saturating_add(1));
-        }
-        let stamp = (
-            show,
-            self.term_cols,
-            self.term_rows,
-            area.x,
-            area.y,
-            area.width,
-            area.height,
-        );
-        if self.dock_stamp == Some(stamp) {
-            return;
-        }
-        self.dock_stamp = Some(stamp);
-        self.send_surface(SurfaceCommand::Dock(surface::DockTarget {
-            show: show && area.width > 1 && area.height > 1,
-            cols: self.term_cols.max(1),
-            rows: self.term_rows.max(1),
-            cells: surface::Cells {
-                x: area.x,
-                y: area.y,
-                width: area.width,
-                height: area.height,
-            },
-            reports: self.reports,
-        }));
-    }
-
-    fn on_shortcut(&mut self, shortcut: surface::Shortcut) {
-        let action = match shortcut {
-            surface::Shortcut::Address => Action::Location,
-            surface::Shortcut::NewTab => Action::NewTab,
-            surface::Shortcut::CloseTab => Action::CloseTab,
-            surface::Shortcut::Reload => Action::Reload,
-            surface::Shortcut::Quit => Action::Quit,
-            surface::Shortcut::Help => Action::Help,
-            surface::Shortcut::Presentation => Action::Presentation,
-            surface::Shortcut::Cancel => {
-                self.page_paused = true;
-                self.dock_stamp = None;
-                self.status = "Page hidden. Press f2 to show it again.".into();
-                Action::Cancel
-            }
-        };
-        self.apply(action);
-    }
-
-    fn send_surface(&mut self, command: SurfaceCommand) {
-        if let Some(surface) = &self.surface {
-            surface.send(command);
-        }
-    }
-
-    fn cycle_render_engine(&mut self, forward: bool) {
-        let available: Vec<_> = surface::engines()
-            .iter()
-            .copied()
-            .filter(|engine| engine.available)
-            .collect();
-        if available.is_empty() {
-            self.status = surface::platform_engine().requirement.into();
-            return;
-        }
-        let current = available
-            .iter()
-            .position(|engine| engine.id == self.settings.general.render_engine)
-            .unwrap_or(0);
-        let len = available.len() as i32;
-        let next = (current as i32 + if forward { 1 } else { -1 }).rem_euclid(len) as usize;
-        self.settings.general.render_engine = available[next].id.to_string();
-        self.browser_name = available[next].name.to_string();
-        self.status = available[next].requirement.into();
-    }
-
-    fn on_surface(&mut self, event: SurfaceEvent) {
-        match event {
-            SurfaceEvent::Ready { name, id, detail } => {
-                self.connecting = false;
-                self.connected = true;
-                self.browser_name = name;
-                self.browser_version = id;
-                self.capabilities = Capabilities::embedded();
-                self.presentation = Presentation::Native;
-                self.status = detail;
-                self.error = None;
-                if self.startup_done {
-                    return;
-                }
-                self.startup_done = true;
-                self.open_startup();
-            }
-            SurfaceEvent::Placement { placed, detail } => {
-                self.dock_placed = placed;
-                self.dock_detail = detail;
-            }
-            SurfaceEvent::Shortcut(shortcut) => self.on_shortcut(shortcut),
-            SurfaceEvent::Failed { message } => {
-                self.connecting = false;
-                self.fail(message);
-            }
-            SurfaceEvent::Opened { id, url } => {
-                self.install_tab(id, url, String::new());
-            }
-            SurfaceEvent::Navigated {
-                id,
-                url,
-                title,
-                can_back,
-                can_forward,
-                loading,
-            } => self.install_surface_page(id, url, title, can_back, can_forward, loading),
-            SurfaceEvent::Title { id, title } => {
-                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
-                    if !title.is_empty() {
-                        tab.title = title;
-                    }
-                }
-                self.set_window_title();
-            }
-            SurfaceEvent::Closed { id } => {
-                self.tabs.close(&id);
-                if self.tabs.tabs.is_empty() {
-                    self.tabs = TabSet::with_welcome(PageContent::welcome(1));
-                }
-                self.sync_surface_tab();
-            }
-            SurfaceEvent::Popup { url } => self.navigate(url, true),
-            SurfaceEvent::Download {
-                url,
-                filename,
-                path,
-                success,
-            } => {
-                self.downloads.upsert(crate::downloads::DownloadUpdate {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    url,
-                    filename,
-                    path,
-                    received: 0,
-                    total: None,
-                    state: if success {
-                        crate::downloads::DownloadState::Completed
-                    } else {
-                        crate::downloads::DownloadState::Failed
-                    },
-                    error: None,
-                });
-                let _ = self.store.save_downloads(&self.downloads);
-            }
-        }
-    }
-
-    fn install_surface_page(
-        &mut self,
-        id: String,
-        url: String,
-        title: String,
-        can_back: bool,
-        can_forward: bool,
-        loading: bool,
-    ) {
-        let shown = if title.is_empty() {
-            url.clone()
-        } else {
-            title.clone()
-        };
-        let content = PageContent {
-            title: shown.clone(),
-            url: url.clone(),
-            blocks: vec![
-                Block::Heading {
-                    level: 1,
-                    text: shown.clone(),
-                },
-                Block::Paragraph {
-                    text: "Rendered in Rover's window. Address, tabs, and history stay in this terminal.".into(),
-                },
-            ],
-            error: None,
-        };
-        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
-            let url_changed = tab.url != url;
-            if !title.is_empty() {
-                tab.title = title.clone();
-            }
-            tab.url = url.clone();
-            tab.loading = loading;
-            tab.can_back = can_back;
-            tab.can_forward = can_forward;
-            tab.content = content;
-            if url_changed {
-                tab.scroll = 0;
-                tab.selected = 0;
-            }
-        }
-        if !loading
-            && !self.settings.privacy.private_session
-            && (url.starts_with("http://") || url.starts_with("https://"))
-        {
-            self.history.record(
-                &url,
-                &shown,
-                self.settings.privacy.history_enabled,
-                self.settings.privacy.history_retention_days,
-            );
-            let _ = self.store.save_history(&self.history);
-            let _ = self.store.save_session(&self.tabs.session_snapshot());
-        }
-        if loading {
-            if self.surface.is_none() {
-                self.status = format!("Loading {url}");
-            }
-        } else {
-            self.error = None;
-            if self.surface.is_none() {
-                self.status = url;
-            }
-        }
     }
 }
 
 enum Wake {
     Terminal(Option<std::io::Result<Event>>),
     Engine(Option<EngineEvent>),
-    Surface(Option<SurfaceEvent>),
     Tick,
 }
 
 async fn recv_engine(engine: &mut Option<EngineHandle>) -> Option<EngineEvent> {
     match engine.as_mut() {
         Some(engine) => engine.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn recv_surface(surface: &mut Option<SurfaceHandle>) -> Option<SurfaceEvent> {
-    match surface.as_mut() {
-        Some(surface) => surface.recv().await,
         None => std::future::pending().await,
     }
 }

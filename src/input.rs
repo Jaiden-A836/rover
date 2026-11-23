@@ -76,8 +76,6 @@ pub enum Action {
     Sidebar(Sidebar),
     /// Bookmark the current page.
     Bookmark,
-    /// Cycle presentation.
-    Presentation,
     /// Copy the selection.
     Copy,
     /// Launch the selected browser again.
@@ -145,8 +143,6 @@ pub enum Action {
     PlaceCursor(usize),
     /// Move the highlighted search suggestion.
     SuggestMove(i32),
-    /// Click the rendered page, in CSS pixels.
-    ViewportClick { x: u32, y: u32 },
 }
 
 /// Shortcut descriptions used by the help screen.
@@ -170,7 +166,6 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
             "Bookmarks / history / downloads",
         ),
         ("s / o", "Settings / browsers"),
-        ("f2", "Hide or show the page. Keys stay in Rover"),
         ("y", "Copy the selection"),
         ("?  f1", "Help"),
         ("q", "Quit"),
@@ -307,7 +302,6 @@ fn browse_key(app: &App, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> O
         KeyCode::Char('j') if ctrl => Some(Action::Sidebar(Sidebar::Downloads)),
         KeyCode::Char('s') => Some(Action::Settings),
         KeyCode::Char('o') => Some(Action::Browsers),
-        KeyCode::F(2) => Some(Action::Presentation),
         KeyCode::Char('y') => Some(Action::Copy),
         KeyCode::Char('r') if !app.connected => Some(Action::Reconnect),
         KeyCode::Char('j') | KeyCode::Down => Some(Action::Move(1)),
@@ -454,18 +448,6 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
             };
         }
     }
-    if let Some(area) = hits.viewport {
-        if area.contains(position) {
-            let (x, y) = crate::ui::graphics::cell_to_css(
-                area,
-                position.x,
-                position.y,
-                hits.viewport_css.0,
-                hits.viewport_css.1,
-            );
-            return Some(Action::ViewportClick { x, y });
-        }
-    }
     for (rect, value) in &hits.suggestions {
         if rect.contains(position) {
             return Some(Action::OpenLink {
@@ -482,9 +464,6 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
                 new_tab,
             });
         }
-    }
-    if contains(hits.presentation, position) {
-        return Some(Action::Presentation);
     }
     if contains(hits.help, position) {
         return Some(Action::Help);

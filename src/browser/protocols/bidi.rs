@@ -7,7 +7,6 @@
 use crate::browser::protocols::json_string;
 use crate::browser::protocols::ws::WsClient;
 use crate::error::RoverError;
-use base64::Engine;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -135,18 +134,6 @@ pub async fn evaluate(
         .ok_or_else(|| RoverError::Protocol("Firefox did not return text Rover can read".into()))
 }
 
-/// Ask Firefox to show this browsing context.
-pub async fn activate(client: &WsClient, context: &str) -> Result<(), RoverError> {
-    client
-        .call(
-            "browsingContext.activate",
-            json!({ "context": context }),
-            Duration::from_secs(5),
-        )
-        .await?;
-    Ok(())
-}
-
 /// Move through session history.
 pub async fn traverse(client: &WsClient, context: &str, delta: i32) -> Result<(), RoverError> {
     client
@@ -181,25 +168,4 @@ pub async fn close(client: &WsClient, context: &str) -> Result<(), RoverError> {
         )
         .await?;
     Ok(())
-}
-
-/// Decode a BiDi screenshot payload.
-pub async fn screenshot(client: &WsClient, context: &str) -> Result<Vec<u8>, RoverError> {
-    let result = client
-        .call(
-            "browsingContext.captureScreenshot",
-            json!({
-                "context": context,
-                "format": { "type": "image/png" }
-            }),
-            Duration::from_secs(20),
-        )
-        .await?;
-    let data = result
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RoverError::Protocol("Firefox did not return a screenshot".into()))?;
-    base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|err| RoverError::Protocol(format!("screenshot data was invalid: {err}")))
 }

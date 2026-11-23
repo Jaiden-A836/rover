@@ -73,19 +73,12 @@ pub struct GeneralSettings {
     pub startup: StartupBehavior,
     /// Id of the preferred browser record.
     pub default_browser_id: Option<String>,
-    /// Embedded rendering engine id. Installed browsers are not valid values.
-    #[serde(default = "default_render_engine")]
-    pub render_engine: String,
-}
-
-fn default_render_engine() -> String {
-    crate::surface::platform_engine().id.to_string()
 }
 
 /// How Rover launches the selected browser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserSettings {
-    /// Launch without a visible window. Native presentation turns this off for the session.
+    /// Launch without a visible window.
     pub headless: bool,
     /// Directory where the browser saves downloads.
     pub download_dir: Option<String>,
@@ -163,7 +156,6 @@ impl Default for Settings {
                 homepage: "rover://welcome".into(),
                 startup: StartupBehavior::Homepage,
                 default_browser_id: None,
-                render_engine: default_render_engine(),
             },
             browser: BrowserSettings {
                 headless: true,
@@ -211,7 +203,6 @@ pub enum SettingKey {
     SearchTemplate,
     Homepage,
     Startup,
-    RenderEngine,
     DefaultBrowser,
     History,
     HistoryDays,
@@ -242,7 +233,6 @@ impl SettingKey {
             Self::SearchTemplate,
             Self::Homepage,
             Self::Startup,
-            Self::RenderEngine,
             Self::DefaultBrowser,
             Self::Theme,
             Self::Density,
@@ -273,7 +263,6 @@ impl SettingKey {
             Self::SearchTemplate => "Search URL",
             Self::Homepage => "Homepage",
             Self::Startup => "Startup",
-            Self::RenderEngine => "Rendering engine",
             Self::DefaultBrowser => "Default browser",
             Self::History => "Record history",
             Self::HistoryDays => "History retention",
@@ -302,7 +291,6 @@ impl SettingKey {
         matches!(
             self,
             Self::Startup
-                | Self::RenderEngine
                 | Self::DefaultBrowser
                 | Self::History
                 | Self::ClearCookies

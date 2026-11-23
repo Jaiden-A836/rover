@@ -1,6 +1,6 @@
 //! Frame layout for the browsing interface.
 
-use crate::app::{App, Mode, Presentation, PromptKind, Sidebar};
+use crate::app::{App, Mode, PromptKind, Sidebar};
 use crate::content::present::interactive;
 use crate::content::{LineStyle, VisualLine};
 use crate::input::help_lines;
@@ -670,14 +670,7 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             );
         }
         Mode::Browse | Mode::Prompt(_) => {
-            let local = app.tabs.current().is_none_or(|tab| tab.is_local());
-            if matches!(app.presentation, Presentation::Screenshot) && !local {
-                draw_screenshot(frame, app, main, theme);
-            } else if matches!(app.presentation, Presentation::Native) && !local {
-                draw_native(frame, app, main, theme);
-            } else {
-                draw_page(frame, app, main, theme);
-            }
+            draw_page(frame, app, main, theme);
         }
     }
     if let Some(sidebar) = sidebar {
@@ -833,57 +826,6 @@ fn paint_wallpaper(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn draw_screenshot(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
-    app.content_width = area.width;
-    app.content_height = area.height;
-    fill(frame, area, theme.bg);
-    let frame_image = app.tabs.current().and_then(|tab| tab.frame.clone());
-    let Some(page) = frame_image else {
-        frame.render_widget(
-            Paragraph::new("Capturing the rendered page from the browser."),
-            area,
-        );
-        return;
-    };
-    let css_width = if page.css_width == 0 {
-        page.image.width()
-    } else {
-        page.css_width
-    };
-    let css_height = if page.css_height == 0 {
-        page.image.height()
-    } else {
-        page.css_height
-    };
-    app.hits.viewport = Some(area);
-    app.hits.viewport_css = (css_width, css_height);
-    if app
-        .graphics
-        .show(frame, area, "viewport", page.generation, &page.image)
-    {
-        return;
-    }
-    frame.render_widget(
-        Paragraph::new("This terminal cannot draw the page. Press f2 to open the browser window."),
-        area,
-    );
-}
-
-fn draw_native(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
-    fill(frame, area, theme.bg);
-    if app.dock_placed {
-        return;
-    }
-    let message = if app.page_paused {
-        "Page hidden. Press f2 to show it here.\nThe tabs and address bar stay in this terminal."
-    } else if app.dock_detail.is_empty() {
-        "Placing the page in this area."
-    } else {
-        app.dock_detail.as_str()
-    };
-    frame.render_widget(Paragraph::new(message).alignment(Alignment::Center), area);
-}
-
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     app.hits.sidebar_area = Some(area);
     let title = match app.sidebar {
@@ -1009,22 +951,14 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     } else {
         "Offline".to_string()
     };
-    let message = if app.dock_placed {
-        String::new()
-    } else {
-        app.error.clone().unwrap_or_else(|| app.status.clone())
-    };
-    let presentation = match app.presentation {
-        Presentation::Document => {
-            let graphics = app.graphics.label();
-            if graphics == "text" || !app.graphics.draws_pixels() {
-                "Page".to_string()
-            } else {
-                format!("Page {graphics}")
-            }
+    let message = app.error.clone().unwrap_or_else(|| app.status.clone());
+    let presentation = {
+        let graphics = app.graphics.label();
+        if graphics == "text" || !app.graphics.draws_pixels() {
+            "Page".to_string()
+        } else {
+            format!("Page {graphics}")
         }
-        Presentation::Screenshot => "Picture".to_string(),
-        Presentation::Native => "Embedded".to_string(),
     };
     let state_label = format!(" {state}  ");
     let mode_label = format!("{presentation} ");
@@ -1037,12 +971,6 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         .saturating_sub(state_width)
         .saturating_sub(mode_width)
         .saturating_sub(help_width);
-    app.hits.presentation = Some(Rect {
-        x: area.x + state_width,
-        y: area.y,
-        width: mode_width,
-        height: 1,
-    });
     app.hits.help = Some(Rect {
         x: area.x + area.width.saturating_sub(help_width),
         y: area.y,
@@ -1185,7 +1113,6 @@ fn setting_section(key: SettingKey) -> &'static str {
         | SettingKey::SearchTemplate
         | SettingKey::Homepage
         | SettingKey::Startup
-        | SettingKey::RenderEngine
         | SettingKey::DefaultBrowser => "General",
         SettingKey::Theme | SettingKey::Density | SettingKey::Sidebar => "Appearance",
         SettingKey::HomeLayout
@@ -1226,10 +1153,6 @@ fn browser_view(app: &App) -> Vec<String> {
         ));
     }
     lines.push(String::new());
-    lines.push(
-        "Rendering uses the embedded engine in Settings. Installed browsers are not embedded."
-            .into(),
-    );
     lines.push("Click selects a row. a adds a path. p sets a profile directory.".into());
     if app.connected {
         lines.push("Capabilities of the connected browser:".into());

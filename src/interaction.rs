@@ -74,18 +74,6 @@ pub fn state_script() -> &'static str {
     r#"(function() { return JSON.stringify({ title: document.title || "", url: location.href, ready: document.readyState, scrollY: window.scrollY || 0 }); })()"#
 }
 
-/// Click whatever is painted at a CSS point in the viewport.
-pub fn click_script(x: u32, y: u32) -> String {
-    format!(
-        "(function() {{ var el = document.elementFromPoint({x}, {y}); if (!el) return \"miss\"; el.click(); return \"ok\"; }})()"
-    )
-}
-
-/// Read the layout viewport size.
-pub fn viewport_script() -> &'static str {
-    "(function() { return JSON.stringify({ w: window.innerWidth || 0, h: window.innerHeight || 0 }); })()"
-}
-
 /// Stop the browser's current load.
 pub fn stop_script() -> &'static str {
     r#"(function() { window.stop(); return JSON.stringify({ok:true}); })()"#

@@ -3,8 +3,6 @@
 use clap::Parser;
 use rover::app::{Startup, execute};
 use rover::error::RoverError;
-use rover::storage;
-use rover::surface;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,7 +10,7 @@ use std::process::ExitCode;
 #[command(
     name = "rover",
     version,
-    about = "Terminal browser with an embedded page window"
+    about = "Terminal browser rendered entirely in the terminal"
 )]
 struct Cli {
     /// Browser id or name to select.
@@ -27,12 +25,6 @@ struct Cli {
     /// Launch the selected browser, open a test page, and exit.
     #[arg(long)]
     check_browser: bool,
-    /// Render a scripted page, then open a URL in Rover's window, and exit.
-    #[arg(long)]
-    check_surface: bool,
-    /// URL opened by `--check-surface`.
-    #[arg(long, default_value = "https://example.com/")]
-    surface_url: String,
 }
 
 fn main() -> ExitCode {
@@ -43,21 +35,12 @@ fn main() -> ExitCode {
         list_browsers: cli.list_browsers,
         check_browser: cli.check_browser,
     };
-    let result = if cli.list_browsers || cli.check_browser {
-        match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime.block_on(execute(startup)),
-            Err(err) => Err(RoverError::Launch(err.to_string())),
-        }
-    } else if cli.check_surface {
-        match storage::data_dir(cli.data_dir.as_deref()) {
-            Ok(dir) => surface::probe(dir.join("surface-check"), &cli.surface_url),
-            Err(err) => Err(err),
-        }
-    } else {
-        surface::launch(startup)
+    let result = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(execute(startup)),
+        Err(err) => Err(RoverError::Launch(err.to_string())),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

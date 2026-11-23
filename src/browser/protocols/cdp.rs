@@ -6,7 +6,6 @@ use crate::browser::protocols::json_string;
 use crate::browser::protocols::ws::WsClient;
 use crate::downloads::{DownloadState, DownloadUpdate};
 use crate::error::RoverError;
-use base64::Engine;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -90,17 +89,6 @@ fn entry_id(entries: &[Value], index: usize) -> Option<i64> {
         .get(index)
         .and_then(|entry| entry.get("id"))
         .and_then(Value::as_i64)
-}
-
-/// Decode a `Page.captureScreenshot` result.
-pub fn screenshot_png(value: &Value) -> Result<Vec<u8>, RoverError> {
-    let data = value
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RoverError::Protocol("the browser did not return a screenshot".into()))?;
-    base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|err| RoverError::Protocol(format!("screenshot data was invalid: {err}")))
 }
 
 /// Convert a browser download event into a Rover update.

@@ -2,12 +2,13 @@
 
 Rover is a terminal browser. Everything is drawn in the terminal by Rover: the address bar, tabs, settings, and the page itself.
 
-Rover does not implement HTML, CSS, or JavaScript. It controls a browser you choose, headlessly, over its automation protocol, and reads text, links, forms, and images from the page. It does not show that browser's window or stream its screen.
+Rover does not implement HTML, CSS, or JavaScript. It controls a browser you choose, headlessly, over its automation protocol, and reads the page's layout, text, colors, links, forms, and images. Rover paints the page itself from that data and draws the pixels in the terminal. The browser never opens a window and never supplies screenshots.
 
 ## Features
 
 - Terminal interface with keyboard and mouse support.
-- The page is drawn in the terminal as text, links, forms, and images. Images use Kitty, iTerm2, Sixel, or half blocks, depending on the terminal.
+- Rover paints pages itself: backgrounds, borders, rounded corners, gradients, fonts, text, and images, then shows them with Kitty, iTerm2, or Sixel graphics. Terminals without those protocols get the page as text. `f2` switches between the two.
+- Click links, buttons, and fields on the drawn page. `j`/`k` move between them, `enter` activates, and the wheel scrolls.
 - Tabs, location bar, search, back, forward, reload, and stop.
 - Local bookmarks, history, and download records.
 - Compact settings.
@@ -65,9 +66,14 @@ terminal interface, tabs, bookmarks, history, settings
                  Rover core
                     |
       headless browser over CDP / WebDriver BiDi
+      (layout, text, and image data only)
+                    |
+      src/render: scene -> SVG -> resvg pixels
+                    |
+      Kitty / iTerm2 / Sixel image in the terminal
 ```
 
-`src/browser` launches the browser headlessly and talks CDP or WebDriver BiDi. `src/content` turns the page into terminal blocks, and `src/ui` draws them.
+`src/browser` launches the browser headlessly and talks CDP or WebDriver BiDi. `src/render` turns the layout it reads into a scene, paints it with `resvg` and system fonts, and `src/ui` shows the pixels. `src/content` is the text view used when the terminal cannot show pictures.
 
 The adapter guide is [docs/adapters.md](docs/adapters.md).
 
@@ -202,6 +208,6 @@ cargo build --release
 
 ## Limitations
 
-- Rover does not ship a browser and does not render HTML itself. It needs an installed Chromium-family browser or Firefox to read pages, and shows a text and image view of them. Pages that depend on layout or scripts may look different from a normal browser.
+- Rover does not ship a browser and does not render HTML itself. It needs an installed Chromium-family browser or Firefox to read pages, and shows a text and image view of them. The painter does not support box shadows, CSS masks, filters, or iframes, and orders overlapping elements only by z-index and document order, so some pages differ from a normal browser. The drawn view needs a terminal with Kitty, iTerm2, or Sixel graphics.
 - Download completion is reported. Byte-by-byte progress is not.
 - Quit from the terminal.

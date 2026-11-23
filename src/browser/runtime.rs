@@ -85,6 +85,15 @@ pub enum EngineCommand {
         /// Pixel delta.
         delta_y: i32,
     },
+    /// Read the page layout for Rover's renderer.
+    Scene {
+        /// Rover tab id.
+        tab: String,
+        /// Layout width in CSS pixels.
+        width: u32,
+        /// Layout height in CSS pixels.
+        height: u32,
+    },
     /// Load images referenced by the current page.
     FetchImages {
         /// Rover tab id.
@@ -144,6 +153,13 @@ pub enum EngineEvent {
         state: PageState,
         /// Extracted content.
         content: PageContent,
+    },
+    /// The page layout for Rover's renderer.
+    Scene {
+        /// Rover tab id.
+        tab: String,
+        /// Parsed layout.
+        scene: Box<crate::render::scene::Scene>,
     },
     /// Pixels for one extracted image.
     ImageReady {
@@ -344,6 +360,15 @@ async fn dispatch(
             let target = target_of(tabs, &tab)?;
             adapter.scroll(&target, delta_y).await?;
             publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Scene { tab, width, height } => {
+            let target = target_of(tabs, &tab)?;
+            let text = adapter.page_scene(&target, width, height).await?;
+            let scene = crate::render::scene::Scene::parse(&text)?;
+            let _ = events.send(EngineEvent::Scene {
+                tab,
+                scene: Box::new(scene),
+            });
         }
         EngineCommand::FetchImages { tab, images } => {
             let target = target_of(tabs, &tab)?;

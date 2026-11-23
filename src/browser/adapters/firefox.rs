@@ -258,6 +258,31 @@ impl BrowserAdapter for FirefoxAdapter {
         parse_extraction(&text)
     }
 
+    async fn page_scene(
+        &mut self,
+        target: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<String, RoverError> {
+        self.require_context(target)?;
+        self.client()?
+            .call(
+                "browsingContext.setViewport",
+                serde_json::json!({
+                    "context": target,
+                    "viewport": { "width": width, "height": height }
+                }),
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+        bidi::evaluate(
+            self.client()?,
+            target,
+            crate::render::script::scene_script(),
+        )
+        .await
+    }
+
     async fn interact(
         &mut self,
         target: &str,

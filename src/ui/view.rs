@@ -14,6 +14,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use std::sync::Arc;
 
 /// Draw Rover into `frame` and record click targets.
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -679,6 +680,10 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
 }
 
 fn draw_page(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
+    app.page_geom = None;
+    if draw_rendered(frame, app, area, theme) {
+        return;
+    }
     let margin = page_margin(area.width);
     let area = Rect {
         x: area.x + margin,
@@ -823,6 +828,128 @@ fn paint_wallpaper(frame: &mut Frame, app: &mut App, area: Rect) {
                 height: 1,
             },
         );
+    }
+}
+
+/// Draw the page with Rover's renderer. Returns false when the text view should be used.
+fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> bool {
+    if !app.rendered_active() || area.width < 4 || area.height < 3 {
+        return false;
+    }
+    let Some((cell_w, cell_h)) = app.graphics.cell_size() else {
+        return false;
+    };
+    let ring = app.ring;
+    let Some(tab) = app.tabs.current_mut() else {
+        return false;
+    };
+    let Some(scene) = tab.scene.clone() else {
+        return false;
+    };
+    let px_w = f32::from(area.width) * f32::from(cell_w);
+    let px_h = f32::from(area.height) * f32::from(cell_h);
+    let vw = scene.width;
+    let vh = vw * px_h / px_w;
+    let scale = (px_w / vw).clamp(0.5, 2.0);
+    tab.view_y = tab.view_y.clamp(0.0, (scene.height - vh).max(0.0));
+    let view_y = tab.view_y;
+    let selected = tab.selected;
+    let band = tab.band.clone();
+    let key_tab = tab.id.clone();
+    app.page_geom = Some(crate::app::PageGeom {
+        area,
+        vw,
+        vh,
+        scale,
+    });
+    app.hits.content = Some(area);
+    app.hits.page = Some(area);
+    let Some(band) = band else {
+        fill(frame, area, theme.bg);
+        frame.render_widget(
+            Paragraph::new("Drawing the page...").alignment(Alignment::Center),
+            Rect {
+                y: area.y + area.height / 2,
+                height: 1,
+                ..area
+            },
+        );
+        return true;
+    };
+    let offset = ((view_y - band.top) * band.scale).round() as i64;
+    let outline = if ring {
+        scene.hits.get(selected).map(|hit| hit.rect)
+    } else {
+        None
+    };
+    let key = format!(
+        "pg:{key_tab}:{}:{offset}:{}:{}x{}:{}",
+        Arc::as_ptr(&band.image) as usize,
+        outline.is_some() as u8 * (selected as u8).wrapping_add(1),
+        area.width,
+        area.height,
+        selected
+    );
+    let image = if app.graphics.has(&key) {
+        image::DynamicImage::new_rgba8(1, 1)
+    } else {
+        crop_band(&band, &scene, view_y, vw, vh, outline)
+    };
+    if !app.graphics.paint(frame, area, &key, &image) {
+        fill(frame, area, theme.bg);
+    }
+    true
+}
+
+/// Cut the visible window out of a painted band, outlining the selected region.
+fn crop_band(
+    band: &crate::render::paint::Band,
+    scene: &crate::render::scene::Scene,
+    view_y: f32,
+    vw: f32,
+    vh: f32,
+    outline: Option<crate::render::scene::Rect>,
+) -> image::DynamicImage {
+    let out_w = (vw * band.scale).round().max(1.0) as u32;
+    let out_h = (vh * band.scale).round().max(1.0) as u32;
+    let bg = scene.bg;
+    let mut out =
+        image::RgbaImage::from_pixel(out_w, out_h, image::Rgba([bg[0], bg[1], bg[2], 255]));
+    let source = band.image.to_rgba8();
+    let offset = ((view_y - band.top) * band.scale).round() as i64;
+    let src_y0 = offset.max(0);
+    let src_y1 = (offset + i64::from(out_h)).min(i64::from(source.height()));
+    if src_y1 > src_y0 {
+        let width = out_w.min(source.width());
+        let view =
+            image::imageops::crop_imm(&source, 0, src_y0 as u32, width, (src_y1 - src_y0) as u32)
+                .to_image();
+        image::imageops::overlay(&mut out, &view, 0, src_y0 - offset);
+    }
+    if let Some(rect) = outline {
+        let thickness = (2.0 * band.scale).ceil().max(2.0) as i64;
+        let x0 = (rect.x * band.scale) as i64 - thickness;
+        let y0 = ((rect.y - view_y) * band.scale) as i64 - thickness;
+        let x1 = ((rect.x + rect.w) * band.scale) as i64 + thickness;
+        let y1 = ((rect.y + rect.h - view_y) * band.scale) as i64 + thickness;
+        let color = image::Rgba([255, 140, 0, 255]);
+        for t in 0..thickness {
+            for x in x0..=x1 {
+                put(&mut out, x, y0 + t, color);
+                put(&mut out, x, y1 - t, color);
+            }
+            for y in y0..=y1 {
+                put(&mut out, x0 + t, y, color);
+                put(&mut out, x1 - t, y, color);
+            }
+        }
+    }
+    image::DynamicImage::ImageRgba8(out)
+}
+
+fn put(image: &mut image::RgbaImage, x: i64, y: i64, color: image::Rgba<u8>) {
+    if x >= 0 && y >= 0 && (x as u32) < image.width() && (y as u32) < image.height() {
+        image.put_pixel(x as u32, y as u32, color);
     }
 }
 

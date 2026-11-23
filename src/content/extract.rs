@@ -290,6 +290,8 @@ pub fn image_script(id: &str) -> String {
     if (xml.length > 200000) return JSON.stringify({{ kind: "error", message: "svg is too large" }});
     return JSON.stringify({{ kind: "svg", data: xml }});
   }}
+  var bgUrl = el.tagName !== "IMG" ? el.getAttribute("data-rover-bg") : null;
+  if (bgUrl) return JSON.stringify({{ kind: "tainted", src: bgUrl }});
   var img = el.tagName === "IMG" ? el : null;
   if (!img) return JSON.stringify({{ kind: "error", message: "not an image" }});
   if (!img.complete || !img.naturalWidth) return JSON.stringify({{ kind: "pending" }});

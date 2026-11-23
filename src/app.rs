@@ -17,6 +17,8 @@ use crate::input::{self, Action};
 use crate::interaction::{Interaction, InteractiveKind};
 use crate::media::{self, ImageCache};
 use crate::navigation::{Location, is_internal, resolve_location};
+use crate::render::paint::{self, Band, BandRequest};
+use crate::render::scene::Scene;
 use crate::settings::{
     Density, HomeLayout, SettingKey, Settings, SidebarDefault, StartupBehavior, ThemeChoice,
 };
@@ -38,6 +40,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Which sidebar is open.
@@ -211,6 +214,18 @@ pub struct App {
     startup_done: bool,
     engine: Option<EngineHandle>,
     press: Option<Press>,
+    /// Draw pages with Rover's renderer when the terminal can show pixels.
+    pub(crate) rendered: bool,
+    /// Placement of the rendered page in the terminal, from the last draw.
+    pub(crate) page_geom: Option<PageGeom>,
+    /// A keyboard-selected region is outlined in the rendered page.
+    pub(crate) ring: bool,
+    raster_tx: tokio::sync::mpsc::UnboundedSender<RasterDone>,
+    raster_rx: tokio::sync::mpsc::UnboundedReceiver<RasterDone>,
+    raster_busy: bool,
+    raster_dirty: bool,
+    scene_busy: bool,
+    scene_tried: std::collections::HashSet<String>,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
     picker_index: usize,
@@ -275,6 +290,7 @@ impl App {
             SidebarDefault::History => Sidebar::History,
             SidebarDefault::Downloads => Sidebar::Downloads,
         };
+        let (raster_tx, raster_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = Self {
             store,
             settings,
@@ -315,6 +331,15 @@ impl App {
             startup_done: false,
             engine: None,
             press: None,
+            rendered: true,
+            page_geom: None,
+            ring: false,
+            raster_tx,
+            raster_rx,
+            raster_busy: false,
+            raster_dirty: false,
+            scene_busy: false,
+            scene_tried: std::collections::HashSet::new(),
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
             picker_index: 0,
@@ -495,6 +520,7 @@ impl App {
         let mut events = EventStream::new();
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, &mut self))?;
+            self.after_draw();
             self.set_window_title();
             let loading = self.is_loading();
             let wait = if matches!(self.mode, Mode::Prompt(_)) || loading {
@@ -504,9 +530,11 @@ impl App {
             };
             let wake = {
                 let engine = &mut self.engine;
+                let raster = &mut self.raster_rx;
                 tokio::select! {
                     event = events.next() => Wake::Terminal(event),
                     engine = recv_engine(engine) => Wake::Engine(engine),
+                    done = raster.recv() => Wake::Raster(done),
                     _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
             };
@@ -515,8 +543,13 @@ impl App {
                 Wake::Terminal(_) => {}
                 Wake::Engine(Some(event)) => self.on_engine(event),
                 Wake::Engine(None) => {}
+                Wake::Raster(Some(done)) => self.install_raster(done),
+                Wake::Raster(None) => {}
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
+                    if loading {
+                        self.refresh_scene();
+                    }
                     if self.connected && (!loading || self.tick % 16 == 0) {
                         self.send(EngineCommand::Health);
                     }
@@ -682,6 +715,8 @@ impl App {
             Action::Top => self.jump(true),
             Action::Bottom => self.jump(false),
             Action::Activate { new_tab } => self.activate_selection(new_tab),
+            Action::PageClick { col, row, new_tab } => self.page_click(col, row, new_tab),
+            Action::ToggleRendered => self.toggle_rendered(),
             Action::ActivateId {
                 element_id,
                 href,
@@ -790,6 +825,7 @@ impl App {
             }
             EngineEvent::Failed { message } => {
                 self.connecting = false;
+                self.scene_busy = false;
                 self.fail(message);
             }
             EngineEvent::Disconnected => {
@@ -809,6 +845,7 @@ impl App {
                 state,
                 content,
             } => self.install_page(tab, state, content),
+            EngineEvent::Scene { tab, scene } => self.install_scene(tab, *scene),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::Download { update } => {
                 self.downloads.upsert(update);
@@ -1166,6 +1203,10 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: i32) {
+        if self.rendered_active() {
+            self.move_hit(delta);
+            return;
+        }
         if !matches!(self.sidebar, Sidebar::Hidden) && matches!(self.mode, Mode::Browse) {
             // Keyboard movement stays on the page. Sidebar uses [ and ].
         }
@@ -1186,6 +1227,10 @@ impl App {
     }
 
     fn scroll_lines(&mut self, delta: i32) {
+        if self.rendered_active() {
+            self.scroll_page(delta as f32 * self.css_per_row());
+            return;
+        }
         let height = self.content_height.max(1);
         let len = self.page_lines().len() as i32;
         let Some(tab) = self.tabs.current_mut() else {
@@ -1206,6 +1251,10 @@ impl App {
     }
 
     fn jump(&mut self, top: bool) {
+        if self.rendered_active() {
+            self.scroll_page(if top { -1.0e9 } else { 1.0e9 });
+            return;
+        }
         let Some(tab) = self.tabs.current_mut() else {
             return;
         };
@@ -1219,6 +1268,10 @@ impl App {
     }
 
     fn activate_selection(&mut self, new_tab: bool) {
+        if self.rendered_active() {
+            self.activate_hit_selected(new_tab);
+            return;
+        }
         let selected = self.tabs.current().map(|tab| tab.selected).unwrap_or(0);
         let lines = self.page_lines();
         let targets = interactive(&lines);
@@ -1242,6 +1295,16 @@ impl App {
         } else {
             InteractiveKind::Link
         };
+        self.activate_kind(kind, element_id, href, new_tab);
+    }
+
+    fn activate_kind(
+        &mut self,
+        kind: InteractiveKind,
+        element_id: String,
+        href: Option<String>,
+        new_tab: bool,
+    ) {
         match kind {
             InteractiveKind::Link => {
                 if let Some(href) = href {
@@ -1689,6 +1752,9 @@ impl App {
             selected: 0,
             preview: None,
             error: None,
+            scene: None,
+            view_y: 0.0,
+            band: None,
         };
         self.tabs.open_browser_tab(tab);
     }
@@ -1726,8 +1792,13 @@ impl App {
                 tab.scroll = 0;
                 tab.selected = 0;
                 tab.preview = None;
+                tab.scene = None;
+                tab.band = None;
+                tab.view_y = 0.0;
+                self.scene_tried.remove(&id);
             }
         }
+        self.refresh_scene_for(&id);
         if !self.settings.privacy.private_session {
             self.history.record(
                 &state.url,
@@ -1790,6 +1861,7 @@ impl App {
     ) {
         if let Some(image) = image {
             self.images.insert_ready(&src, image);
+            self.raster_dirty = true;
             return;
         }
         let message = error.unwrap_or_else(|| "the image could not be shown".into());
@@ -2040,6 +2112,312 @@ impl App {
         prompt.suggestion = next.clamp(0, count - 1) as usize;
     }
 
+    /// Whether Rover can paint pages as pixels in this terminal.
+    pub(crate) fn can_render(&self) -> bool {
+        self.rendered && self.graphics.draws_pixels()
+    }
+
+    /// Whether the current tab is shown by Rover's renderer.
+    pub(crate) fn rendered_active(&self) -> bool {
+        self.can_render()
+            && self
+                .tabs
+                .current()
+                .is_some_and(|tab| !tab.is_local() && tab.scene.is_some())
+    }
+
+    fn css_per_row(&self) -> f32 {
+        self.page_geom
+            .map(|geom| geom.vh / f32::from(geom.area.height.max(1)))
+            .unwrap_or(20.0)
+    }
+
+    fn scroll_page(&mut self, delta: f32) {
+        let vh = self.page_geom.map(|geom| geom.vh).unwrap_or(600.0);
+        self.ring = false;
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        let Some(scene) = tab.scene.as_ref() else {
+            return;
+        };
+        let max = (scene.height - vh).max(0.0);
+        tab.view_y = (tab.view_y + delta).clamp(0.0, max);
+    }
+
+    fn move_hit(&mut self, delta: i32) {
+        let vh = self.page_geom.map(|geom| geom.vh).unwrap_or(600.0);
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        let Some(scene) = tab.scene.clone() else {
+            return;
+        };
+        if scene.hits.is_empty() {
+            return;
+        }
+        let last = scene.hits.len() as i32 - 1;
+        let next = if self.ring {
+            (tab.selected as i32 + delta).clamp(0, last)
+        } else {
+            // Start from the first region on screen.
+            let first = scene
+                .hits
+                .iter()
+                .position(|hit| hit.rect.y + hit.rect.h > tab.view_y)
+                .unwrap_or(0) as i32;
+            if delta > 0 { first } else { first - 1 }.clamp(0, last)
+        } as usize;
+        tab.selected = next;
+        let rect = scene.hits[next].rect;
+        if rect.y < tab.view_y || rect.y + rect.h > tab.view_y + vh {
+            tab.view_y = (rect.y - vh / 3.0).clamp(0.0, (scene.height - vh).max(0.0));
+        }
+        let hit = &scene.hits[next];
+        self.status = match &hit.href {
+            Some(href) => format!("{}  {href}", hit.label),
+            None => hit.label.clone(),
+        };
+        self.ring = true;
+    }
+
+    fn activate_hit_selected(&mut self, new_tab: bool) {
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        let Some(hit) = tab
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.hits.get(tab.selected))
+            .cloned()
+        else {
+            return;
+        };
+        self.activate_kind(hit.k, hit.id, hit.href, new_tab);
+    }
+
+    fn page_click(&mut self, col: u16, row: u16, new_tab: bool) {
+        let Some(geom) = self.page_geom else {
+            return;
+        };
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        let Some(scene) = tab.scene.clone() else {
+            return;
+        };
+        let fx = (f32::from(col.saturating_sub(geom.area.x)) + 0.5)
+            / f32::from(geom.area.width.max(1))
+            * geom.vw;
+        let fy = tab.view_y
+            + (f32::from(row.saturating_sub(geom.area.y)) + 0.5)
+                / f32::from(geom.area.height.max(1))
+                * geom.vh;
+        let Some(index) = scene.hit_at(fx, fy) else {
+            return;
+        };
+        tab.selected = index;
+        self.ring = false;
+        let hit = scene.hits[index].clone();
+        self.activate_kind(hit.k, hit.id, hit.href, new_tab);
+    }
+
+    fn toggle_rendered(&mut self) {
+        if !self.graphics.draws_pixels() {
+            self.status = "This terminal cannot show pictures, so Rover shows page text.".into();
+            return;
+        }
+        self.rendered = !self.rendered;
+        self.ring = false;
+        if self.rendered {
+            self.status = "Rover is drawing the page.".into();
+            self.refresh_scene();
+        } else {
+            self.status = "Page text view.".into();
+        }
+    }
+
+    /// Layout size handed to the browser, in CSS pixels.
+    fn scene_viewport(&self) -> (u32, u32) {
+        let (cell_w, cell_h) = self.graphics.cell_size().unwrap_or((8, 16));
+        let width = (u32::from(self.term_cols) * u32::from(cell_w)).clamp(800, 1440);
+        let height = (u32::from(self.term_rows) * u32::from(cell_h)).clamp(600, 1200);
+        (width, height)
+    }
+
+    fn refresh_scene(&mut self) {
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.is_local() {
+            return;
+        }
+        let id = tab.id.clone();
+        self.refresh_scene_for(&id);
+    }
+
+    fn refresh_scene_for(&mut self, id: &str) {
+        if !self.can_render() || self.scene_busy || !self.connected {
+            return;
+        }
+        if self.tabs.current().is_none_or(|tab| tab.id != id) {
+            return;
+        }
+        let (width, height) = self.scene_viewport();
+        self.scene_busy = true;
+        self.send(EngineCommand::Scene {
+            tab: id.to_string(),
+            width,
+            height,
+        });
+    }
+
+    fn install_scene(&mut self, id: String, scene: Scene) {
+        self.scene_busy = false;
+        let scene = Arc::new(scene);
+        let mut jobs = Vec::new();
+        for (element, src) in scene.image_sources() {
+            if self.images.get(&src).is_some() {
+                continue;
+            }
+            if src.starts_with("data:") {
+                match media::decode_data_url(&src) {
+                    Ok(image) => self.images.insert_ready(&src, Arc::new(image)),
+                    Err(err) => self.images.insert_failed(&src, err),
+                }
+                continue;
+            }
+            if element.is_empty() {
+                continue;
+            }
+            self.images.insert_pending(&src);
+            jobs.push((element, src));
+            if jobs.len() >= 80 {
+                break;
+            }
+        }
+        for chunk in jobs.chunks(6) {
+            self.send(EngineCommand::FetchImages {
+                tab: id.clone(),
+                images: chunk.to_vec(),
+            });
+        }
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.scene = Some(scene);
+        }
+        self.raster_dirty = true;
+    }
+
+    fn install_raster(&mut self, done: RasterDone) {
+        self.raster_busy = false;
+        match done.result {
+            Ok(band) => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == done.tab) {
+                    if tab
+                        .scene
+                        .as_ref()
+                        .is_some_and(|scene| Arc::ptr_eq(scene, &done.scene))
+                    {
+                        tab.band = Some(band);
+                    } else {
+                        self.raster_dirty = true;
+                    }
+                }
+            }
+            Err(message) => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == done.tab) {
+                    tab.scene = None;
+                    tab.band = None;
+                }
+                self.status = message;
+            }
+        }
+    }
+
+    /// Work that depends on what the last draw placed on screen.
+    fn after_draw(&mut self) {
+        if self.can_render() && !self.scene_busy && self.connected {
+            let missing = self
+                .tabs
+                .current()
+                .filter(|tab| !tab.is_local() && tab.scene.is_none())
+                .map(|tab| tab.id.clone());
+            if let Some(id) = missing {
+                if self.scene_tried.insert(id.clone()) {
+                    self.refresh_scene_for(&id);
+                }
+            }
+        }
+        if !self.rendered_active() {
+            return;
+        }
+        let (want_width, _) = self.scene_viewport();
+        let stale_width = self
+            .tabs
+            .current()
+            .and_then(|tab| tab.scene.as_ref())
+            .is_some_and(|scene| (scene.width - want_width as f32).abs() > 24.0);
+        if stale_width {
+            self.refresh_scene();
+        }
+        self.spawn_raster();
+    }
+
+    fn spawn_raster(&mut self) {
+        if self.raster_busy {
+            return;
+        }
+        let Some(geom) = self.page_geom else {
+            return;
+        };
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        let Some(scene) = tab.scene.clone() else {
+            return;
+        };
+        let covers = tab.band.as_ref().is_some_and(|band| {
+            band.top <= tab.view_y + 0.5
+                && (band.top + band.height >= tab.view_y + geom.vh - 0.5
+                    || band.top + band.height >= scene.height - 0.5)
+                && (band.scale - geom.scale).abs() < 0.06
+        });
+        if covers && !self.raster_dirty {
+            return;
+        }
+        let top = (tab.view_y - geom.vh).max(0.0);
+        let height = geom.vh * 3.0;
+        let mut images = std::collections::HashMap::new();
+        for item in &scene.items {
+            if let crate::render::scene::Item::Image { rect, src, .. } = item {
+                if rect.touches_span(top, top + height) {
+                    if let Some(media::ImageSlot::Ready(image)) = self.images.get(src) {
+                        images.insert(src.clone(), image.clone());
+                    }
+                }
+            }
+        }
+        let request = BandRequest {
+            scene: scene.clone(),
+            images,
+            top,
+            height,
+            scale: geom.scale,
+        };
+        let id = tab.id.clone();
+        let tx = self.raster_tx.clone();
+        self.raster_busy = true;
+        self.raster_dirty = false;
+        tokio::task::spawn_blocking(move || {
+            let result = paint::paint_band(&request);
+            let _ = tx.send(RasterDone {
+                tab: id,
+                scene,
+                result,
+            });
+        });
+    }
+
     fn fail(&mut self, message: String) {
         if let Some(tab) = self.tabs.current_mut() {
             tab.loading = false;
@@ -2075,9 +2453,29 @@ impl App {
     }
 }
 
+/// Where the rendered page sits in the terminal.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PageGeom {
+    /// Terminal cells showing the page.
+    pub area: ratatui::layout::Rect,
+    /// Visible width in CSS pixels.
+    pub vw: f32,
+    /// Visible height in CSS pixels.
+    pub vh: f32,
+    /// Device pixels per CSS pixel.
+    pub scale: f32,
+}
+
+struct RasterDone {
+    tab: String,
+    scene: Arc<Scene>,
+    result: Result<Band, String>,
+}
+
 enum Wake {
     Terminal(Option<std::io::Result<Event>>),
     Engine(Option<EngineEvent>),
+    Raster(Option<RasterDone>),
     Tick,
 }
 
@@ -2318,5 +2716,41 @@ mod tests {
             assert!(!text.contains('█'), "{width}x{height}");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[tokio::test]
+    async fn rendered_page_is_painted_by_rover_into_the_terminal() {
+        let root = std::env::temp_dir().join(format!("rover-render-{}", uuid::Uuid::new_v4()));
+        let mut app = App::open(root.clone(), None, false).expect("app");
+        app.graphics = crate::ui::graphics::Graphics::halfblocks();
+        app.install_tab("t1".into(), "https://example.test/".into(), "Test".into());
+        let scene = Scene::parse(
+            r#"{"width":800,"height":1600,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":800,"h":600,"bg":[200,0,0,255]}],
+              "hits":[{"x":10,"y":10,"w":100,"h":30,"id":"r1","href":"https://example.test/next","k":"link","label":"Next"}]}"#,
+        )
+        .expect("scene");
+        app.install_scene("t1".into(), scene);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("draw");
+        app.after_draw();
+        let done = app.raster_rx.recv().await.expect("raster");
+        app.install_raster(done);
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("draw");
+        let geom = app.page_geom.expect("page placed");
+        let cell = terminal
+            .backend()
+            .buffer()
+            .cell((geom.area.x + 2, geom.area.y + 2))
+            .expect("cell")
+            .clone();
+        assert_ne!(cell.bg, ratatui::style::Color::Reset);
+        app.page_click(geom.area.x + 1, geom.area.y + 1, false);
+        assert!(app.rendered_active());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

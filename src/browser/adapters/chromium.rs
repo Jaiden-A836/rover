@@ -305,6 +305,31 @@ impl BrowserAdapter for ChromiumAdapter {
         parse_extraction(&text)
     }
 
+    async fn page_scene(
+        &mut self,
+        target: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<String, RoverError> {
+        let page = self.page_mut(target)?;
+        page.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+            Duration::from_secs(5),
+        )
+        .await?;
+        cdp::evaluate(
+            self.page_mut(target)?,
+            crate::render::script::scene_script(),
+        )
+        .await
+    }
+
     async fn interact(
         &mut self,
         target: &str,

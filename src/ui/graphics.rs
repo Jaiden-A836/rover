@@ -67,6 +67,19 @@ impl Graphics {
         self.picker.is_some()
     }
 
+    /// Pixel size of one terminal cell, when the terminal reports it.
+    pub fn cell_size(&self) -> Option<(u16, u16)> {
+        self.picker.as_ref().map(|picker| {
+            let size = picker.font_size();
+            (size.width.max(1), size.height.max(1))
+        })
+    }
+
+    /// Whether a drawing for `key` is already prepared.
+    pub fn has(&self, key: &str) -> bool {
+        self.protocols.contains_key(key)
+    }
+
     /// Draw `image` into `area`, scaled to the cells without stretching.
     pub fn paint(
         &mut self,

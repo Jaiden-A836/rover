@@ -4,7 +4,10 @@
 //! the selected browser, but the rest of the application does not need that id.
 
 use crate::content::{ImagePreview, PageContent};
+use crate::render::paint::Band;
+use crate::render::scene::Scene;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// One open tab.
 #[derive(Debug, Clone)]
@@ -31,6 +34,12 @@ pub struct Tab {
     pub preview: Option<ImagePreview>,
     /// Last page error.
     pub error: Option<String>,
+    /// Layout Rover paints the page from.
+    pub scene: Option<Arc<Scene>>,
+    /// Top of the visible part of the page in CSS pixels.
+    pub view_y: f32,
+    /// Painted pixels near the viewport.
+    pub band: Option<Band>,
 }
 
 impl Tab {
@@ -48,6 +57,9 @@ impl Tab {
             selected: 0,
             preview: None,
             error: None,
+            scene: None,
+            view_y: 0.0,
+            band: None,
         }
     }
 

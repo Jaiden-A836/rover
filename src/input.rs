@@ -58,6 +58,10 @@ pub enum Action {
     /// Activate the selection.
     Activate { new_tab: bool },
     /// Activate an element from a click.
+    /// Click the rendered page at a terminal cell.
+    PageClick { col: u16, row: u16, new_tab: bool },
+    /// Switch between Rover's drawn page and page text.
+    ToggleRendered,
     ActivateId {
         /// Element id.
         element_id: String,
@@ -154,6 +158,7 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
         ("esc", "Close overlay, cancel, or stop"),
         ("alt+left / alt+right", "Back / forward"),
         ("ctrl+r  f5", "Reload"),
+        ("f2", "Switch between the drawn page and page text"),
         ("ctrl+t / ctrl+w", "New tab / close tab"),
         ("ctrl+tab / ctrl+shift+tab", "Next / previous tab"),
         ("alt+1 to alt+8", "Switch tab"),
@@ -226,6 +231,7 @@ fn prompt_key(key: KeyEvent, ctrl: bool) -> Option<Action> {
         .modifiers
         .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
     match key.code {
+        KeyCode::F(2) => Some(Action::ToggleRendered),
         KeyCode::Enter if ctrl => Some(Action::SubmitForm),
         KeyCode::Enter => Some(Action::Submit),
         KeyCode::Esc => Some(Action::Cancel),
@@ -446,6 +452,15 @@ fn click(hits: &HitMap, position: Position, button: MouseButton) -> Option<Actio
                 Some(Panel::Files { .. }) => Some(Action::PickerPick(*index)),
                 Some(Panel::Help) | None => None,
             };
+        }
+    }
+    if let Some(area) = hits.page {
+        if area.contains(position) {
+            return Some(Action::PageClick {
+                col: position.x,
+                row: position.y,
+                new_tab,
+            });
         }
     }
     for (rect, value) in &hits.suggestions {

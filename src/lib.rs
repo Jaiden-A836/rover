@@ -17,6 +17,7 @@ pub mod input;
 pub mod interaction;
 pub mod media;
 pub mod navigation;
+pub mod render;
 pub mod security;
 pub mod settings;
 pub mod storage;

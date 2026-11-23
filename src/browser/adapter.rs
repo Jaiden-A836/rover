@@ -61,6 +61,17 @@ pub trait BrowserAdapter: Send {
     /// Extract a terminal representation of the page.
     async fn page_content(&mut self, target: &str) -> Result<PageContent, RoverError>;
 
+    /// Read the page's layout for Rover's renderer, as JSON text.
+    ///
+    /// The browser lays the page out at `width` by `height` CSS pixels. It does
+    /// not draw anything Rover shows.
+    async fn page_scene(
+        &mut self,
+        target: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<String, RoverError>;
+
     /// Perform a user action in the page.
     async fn interact(
         &mut self,

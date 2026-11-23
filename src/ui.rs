@@ -68,6 +68,8 @@ pub struct HitMap {
     pub sidebar: Vec<(Rect, usize)>,
     /// Content viewport.
     pub content: Option<Rect>,
+    /// Area Rover's renderer draws the page in.
+    pub page: Option<Rect>,
     /// Sidebar viewport.
     pub sidebar_area: Option<Rect>,
     /// Sidebar heading.

@@ -162,11 +162,29 @@ pub fn overlay_text(buffer: &mut Buffer, area: Rect, scene: &Scene, view_y: f32,
     }
     runs.sort_by_key(|(row, first, _)| (*row, *first));
     let mut free = vec![0u16; usize::from(area.height)];
+    // Per row: where the last run ended on the page, and how much narrower
+    // than the page it was drawn. A gap after it shrinks by the same ratio, so
+    // a link keeps its place in the sentence instead of drifting far away.
+    let mut last: Vec<Option<(f32, f32)>> = vec![None; usize::from(area.height)];
     for (row, natural, item) in runs {
-        let Item::Text { s, c, fw, deco, .. } = item else {
+        let Item::Text {
+            s,
+            c,
+            fw,
+            deco,
+            rect,
+            ..
+        } = item
+        else {
             continue;
         };
-        let first = natural.max(free[usize::from(row)]);
+        let first = match last[usize::from(row)] {
+            Some((right, ratio)) if rect.x - right <= rect.h * 0.6 => {
+                let gap = ((rect.x - right) / cw * ratio).round().max(1.0) as u16;
+                (free[usize::from(row)] + gap).min(natural.max(free[usize::from(row)]))
+            }
+            _ => natural.max(free[usize::from(row)]),
+        };
         let mut modifier = Modifier::empty();
         if *fw >= 600 {
             modifier |= Modifier::BOLD;
@@ -191,6 +209,8 @@ pub fn overlay_text(buffer: &mut Buffer, area: Rect, scene: &Scene, view_y: f32,
             col += 1;
         }
         free[usize::from(row)] = col;
+        let wide = (rect.w / cw).max(1.0);
+        last[usize::from(row)] = Some((rect.x + rect.w, ((col - first) as f32 / wide).min(1.0)));
     }
 }
 

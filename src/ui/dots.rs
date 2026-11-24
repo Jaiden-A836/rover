@@ -19,7 +19,7 @@ pub const SAMPLES: (u32, u32) = (2, 4);
 const FLAT: i32 = 20;
 
 /// Luminance spread at or above which thin ink is drawn as Braille dots.
-const SHARP: i32 = 110;
+const SHARP: i32 = 170;
 
 /// One prepared cell.
 #[derive(Clone, Copy)]
@@ -46,6 +46,7 @@ impl Grid {
                 FilterType::Lanczos3,
             )
             .to_rgb8();
+        let pixels = image::imageops::unsharpen(&pixels, 1.0, 3);
         let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
         for row in 0..u32::from(height) {
             for col in 0..u32::from(width) {
@@ -293,7 +294,7 @@ fn glyph(pixels: &RgbImage, x: u32, y: u32) -> Glyph {
     let ink_count = dark.min(cell.len() - dark);
     // Photos and soft edges keep their colour in quadrants; Braille is for
     // sharp, thin ink such as icons and rules.
-    if high - low < SHARP || ink_count > 3 {
+    if high - low < SHARP || ink_count > 2 {
         return quadrants(&cell);
     }
     let mut mask = 0u32;

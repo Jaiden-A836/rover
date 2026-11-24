@@ -2303,13 +2303,7 @@ impl App {
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
         if self.graphics.is_halfblocks() {
-            // One cell is 3x6 layout pixels: whole pixels keep thin strokes
-            // crisp, pages are not oversized, pictures keep many cells, and
-            // text is drawn as terminal characters.
-            return (
-                (u32::from(self.term_cols) * 3).clamp(480, 3200),
-                (u32::from(self.term_rows) * 6).clamp(320, 2000),
-            );
+            return halfblock_viewport(self.term_cols, self.term_rows);
         }
         let cell = self.graphics.cell_size().unwrap_or((8, 16));
         layout_viewport(self.term_cols, self.term_rows, cell)
@@ -2913,9 +2907,28 @@ pub fn layout_viewport(cols: u16, rows: u16, cell: (u16, u16)) -> (u32, u32) {
     )
 }
 
+/// CSS size of the page's window in the half-block renderer.
+///
+/// Pages are laid out at a desktop browser width, not a fixed pixel count per
+/// cell, so a page is not blown up on a wide terminal. The height keeps pixels
+/// square (a cell is twice as tall as wide).
+fn halfblock_viewport(cols: u16, rows: u16) -> (u32, u32) {
+    let width = (u32::from(cols) * 4).clamp(1024, 2560);
+    let per_cell = f64::from(width) / f64::from(cols.max(1));
+    let height = (f64::from(rows) * per_cell * 2.0).round() as u32;
+    (width, height.clamp(480, 3200))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn halfblock_layout_uses_a_desktop_width_with_square_pixels() {
+        assert_eq!(super::halfblock_viewport(200, 55), (1024, 563));
+        assert_eq!(super::halfblock_viewport(362, 95).0, 1448);
+        assert_eq!(super::halfblock_viewport(900, 50).0, 2560);
+    }
+
     #[test]
     fn layout_follows_the_terminal_pixel_size_and_density() {
         // 8x16 cells: one CSS pixel per terminal pixel.

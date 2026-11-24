@@ -77,11 +77,23 @@ def start(args):
   set number of columns of selected tab of window id {wid} to {cols}
   set number of rows of selected tab of window id {wid} to {rows}
 end tell''')
+    park(wid)
     json.dump({"window": wid, "fifo": fifo, "launcher": launcher}, open(STATE, "w"))
     time.sleep(1.5)
+    if prev and prev != "Terminal":
+        osa(f'tell application "System Events" to set frontmost of process "{prev}" to true')
     now = front()
     note = "" if now == prev else f"  WARNING: focus moved {prev} -> {now}"
     print(f"window {wid} {cols}x{rows}{note}")
+
+def park(wid):
+    """Move the window past the right edge of the screen so it cannot cover
+    anything, and keep the window you were using in front of it."""
+    osa(f'''tell application "Finder" to set b to bounds of window of desktop
+tell application "Terminal"
+  set {{x1, y1, x2, y2}} to bounds of window id {wid}
+  set bounds of window id {wid} to {{(item 3 of b) + 40, y1, (item 3 of b) + 40 + (x2 - x1), y2}}
+end tell''')
 
 def q(s):
     return "'" + s.replace("'", "'\\''") + "'"

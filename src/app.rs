@@ -34,7 +34,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
@@ -554,17 +554,7 @@ impl App {
                 }
             };
             match wake {
-                Wake::Terminal(Some(Ok(event))) => {
-                    self.on_terminal(event);
-                    // Apply input that queued up while the last frame drew, so
-                    // a burst of wheel events costs one frame, not one each.
-                    while !self.quit {
-                        let Some(Some(Ok(next))) = events.next().now_or_never() else {
-                            break;
-                        };
-                        self.on_terminal(next);
-                    }
-                }
+                Wake::Terminal(Some(Ok(event))) => self.on_terminal(event),
                 Wake::Terminal(_) => {}
                 Wake::Engine(Some(event)) => self.on_engine(event),
                 Wake::Engine(None) => {}

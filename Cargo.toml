@@ -47,8 +47,5 @@ libc = "0.2.191"
 termwiz = "0.23.3"
 
 # Page rendering is far too slow unoptimised, so `cargo run` optimises dependencies.
-[profile.dev]
-opt-level = 2
-
 [profile.dev.package."*"]
 opt-level = 3

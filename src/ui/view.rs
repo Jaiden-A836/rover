@@ -966,21 +966,14 @@ fn crop_band(
     let bg = scene.bg;
     let mut out =
         image::RgbaImage::from_pixel(out_w, out_h, image::Rgba([bg[0], bg[1], bg[2], 255]));
-    let converted;
-    let source = match band.image.as_rgba8() {
-        Some(rgba) => rgba,
-        None => {
-            converted = band.image.to_rgba8();
-            &converted
-        }
-    };
+    let source = band.image.to_rgba8();
     let offset = ((view_y - band.top) * band.scale).round() as i64;
     let src_y0 = offset.max(0);
     let src_y1 = (offset + i64::from(out_h)).min(i64::from(source.height()));
     if src_y1 > src_y0 {
         let width = out_w.min(source.width());
         let view =
-            image::imageops::crop_imm(source, 0, src_y0 as u32, width, (src_y1 - src_y0) as u32)
+            image::imageops::crop_imm(&source, 0, src_y0 as u32, width, (src_y1 - src_y0) as u32)
                 .to_image();
         image::imageops::overlay(&mut out, &view, 0, src_y0 - offset);
     }

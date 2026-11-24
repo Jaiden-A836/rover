@@ -150,6 +150,7 @@ fn build_svg(
     let mut body = String::new();
     let mut clips: HashMap<[i32; 4], usize> = HashMap::new();
     let mut gradients = 0usize;
+    let mut filters = 0usize;
     let _ = write!(
         body,
         r#"<rect x="0" y="{top}" width="{w}" height="{height}" fill="{bg}"{op}/>"#,
@@ -174,18 +175,27 @@ fn build_svg(
                 r,
                 bw,
                 bc,
+                sh,
+                fl,
                 ..
-            } => paint_box(
-                &mut body,
-                &mut defs,
-                &mut gradients,
-                *rect,
-                *bg,
-                grad.as_ref(),
-                *r,
-                *bw,
-                *bc,
-            ),
+            } => {
+                let filtered = filter_open(fl, &mut defs, &mut body, &mut filters);
+                paint_shadows(&mut body, &mut defs, &mut filters, *rect, *r, sh);
+                paint_box(
+                    &mut body,
+                    &mut defs,
+                    &mut gradients,
+                    *rect,
+                    *bg,
+                    grad.as_ref(),
+                    *r,
+                    *bw,
+                    *bc,
+                );
+                if filtered {
+                    body.push_str("</g>");
+                }
+            }
             Item::Text {
                 rect,
                 s,
@@ -204,12 +214,17 @@ fn build_svg(
                 fit,
                 r,
                 o,
+                fl,
                 ..
             } => {
                 if let Some(image) = images.get(src) {
+                    let filtered = filter_open(fl, &mut defs, &mut body, &mut filters);
                     paint_image(
                         &mut body, &mut defs, &mut clips, *rect, image, fit, *r, *o, scale,
                     );
+                    if filtered {
+                        body.push_str("</g>");
+                    }
                 }
             }
         }
@@ -221,6 +236,118 @@ fn build_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{height}" viewBox="0 {top} {w} {height}"><defs>{defs}</defs>{body}</svg>"#,
         w = scene.width,
     )
+}
+
+/// Open a group that applies CSS filter functions. Returns whether it opened.
+fn filter_open(
+    functions: &[(String, f32)],
+    defs: &mut String,
+    body: &mut String,
+    counter: &mut usize,
+) -> bool {
+    let mut primitives = String::new();
+    for (name, amount) in functions {
+        let a = *amount;
+        match name.as_str() {
+            "blur" if a > 0.0 => {
+                let _ = write!(primitives, r#"<feGaussianBlur stdDeviation="{a}"/>"#);
+            }
+            "grayscale" => {
+                let s = 1.0 - a.clamp(0.0, 1.0);
+                let _ = write!(
+                    primitives,
+                    r#"<feColorMatrix type="saturate" values="{s}"/>"#
+                );
+            }
+            "saturate" => {
+                let _ = write!(
+                    primitives,
+                    r#"<feColorMatrix type="saturate" values="{}"/>"#,
+                    a.max(0.0)
+                );
+            }
+            "brightness" => {
+                let _ = write!(
+                    primitives,
+                    r#"<feComponentTransfer><feFuncR type="linear" slope="{a}"/><feFuncG type="linear" slope="{a}"/><feFuncB type="linear" slope="{a}"/></feComponentTransfer>"#
+                );
+            }
+            "contrast" => {
+                let i = 0.5 - a / 2.0;
+                let _ = write!(
+                    primitives,
+                    r#"<feComponentTransfer><feFuncR type="linear" slope="{a}" intercept="{i}"/><feFuncG type="linear" slope="{a}" intercept="{i}"/><feFuncB type="linear" slope="{a}" intercept="{i}"/></feComponentTransfer>"#
+                );
+            }
+            "invert" => {
+                let lo = a.clamp(0.0, 1.0);
+                let hi = 1.0 - lo;
+                let _ = write!(
+                    primitives,
+                    r#"<feComponentTransfer><feFuncR type="table" tableValues="{lo} {hi}"/><feFuncG type="table" tableValues="{lo} {hi}"/><feFuncB type="table" tableValues="{lo} {hi}"/></feComponentTransfer>"#
+                );
+            }
+            _ => {}
+        }
+    }
+    if primitives.is_empty() {
+        return false;
+    }
+    let id = *counter;
+    *counter += 1;
+    let _ = write!(
+        defs,
+        r#"<filter id="f{id}" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">{primitives}</filter>"#
+    );
+    let _ = write!(body, r#"<g filter="url(#f{id})">"#);
+    true
+}
+
+/// Paint outer box shadows as blurred, offset copies of the box.
+fn paint_shadows(
+    body: &mut String,
+    defs: &mut String,
+    counter: &mut usize,
+    rect: Rect,
+    radius: f32,
+    shadows: &[crate::render::scene::Shadow],
+) {
+    // The first listed shadow is on top, so paint in reverse.
+    for shadow in shadows.iter().rev().take(4) {
+        if shadow.c[3] == 0 {
+            continue;
+        }
+        let spread = shadow.s;
+        let (x, y) = (rect.x + shadow.dx - spread, rect.y + shadow.dy - spread);
+        let (w, h) = (rect.w + spread * 2.0, rect.h + spread * 2.0);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let rx = (radius + spread).clamp(0.0, w.min(h) / 2.0);
+        let blur = (shadow.b / 2.0).clamp(0.0, 80.0);
+        let filter = if blur > 0.3 {
+            let id = *counter;
+            *counter += 1;
+            let pad = blur * 3.0;
+            let _ = write!(
+                defs,
+                r#"<filter id="f{id}" filterUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}"><feGaussianBlur stdDeviation="{blur}"/></filter>"#,
+                x - pad,
+                y - pad,
+                w + pad * 2.0,
+                h + pad * 2.0
+            );
+            format!(r#" filter="url(#f{id})""#)
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            body,
+            r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" fill="{}"{}{filter}/>"#,
+            hex(shadow.c),
+            opacity_attr("fill-opacity", shadow.c[3]),
+        );
+    }
 }
 
 fn clip_open(
@@ -512,5 +639,60 @@ mod tests {
         let rgba = band.image.to_rgba8();
         assert_eq!(rgba.get_pixel(20, 20).0, [255, 0, 0, 255]);
         assert_eq!(rgba.get_pixel(2, 2).0, [255, 255, 255, 255]);
+    }
+
+    fn paint(json: &str, _w: f32, h: f32) -> image::RgbaImage {
+        let scene = Scene::parse(json).unwrap();
+        paint_band(&BandRequest {
+            scene: Arc::new(scene),
+            images: HashMap::new(),
+            top: 0.0,
+            height: h,
+            scale: 1.0,
+        })
+        .unwrap()
+        .image
+        .to_rgba8()
+    }
+
+    #[test]
+    fn box_shadow_darkens_the_area_around_the_box() {
+        let plain = paint(
+            r#"{"width":100,"height":100,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":30,"y":30,"w":40,"h":40,"bg":[255,255,255,255]}]}"#,
+            100.0,
+            100.0,
+        );
+        let shadowed = paint(
+            r#"{"width":100,"height":100,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":30,"y":30,"w":40,"h":40,"bg":[255,255,255,255],
+               "sh":[{"dx":0,"dy":6,"b":12,"s":0,"c":[0,0,0,200]}]}]}"#,
+            100.0,
+            100.0,
+        );
+        // Just below the box the shadow is visible; the box itself is unchanged.
+        assert!(shadowed.get_pixel(50, 74).0[0] < plain.get_pixel(50, 74).0[0] - 20);
+        assert_eq!(shadowed.get_pixel(50, 50).0, [255, 255, 255, 255]);
+        assert_eq!(shadowed.get_pixel(2, 2).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn css_filters_change_image_and_box_colors() {
+        let gray = paint(
+            r#"{"width":60,"height":60,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":10,"y":10,"w":40,"h":40,"bg":[255,0,0,255],"fl":[["grayscale",1.0]]}]}"#,
+            60.0,
+            60.0,
+        );
+        let p = gray.get_pixel(30, 30).0;
+        assert!((i32::from(p[0]) - i32::from(p[1])).abs() < 8, "{p:?}");
+        let inverted = paint(
+            r#"{"width":60,"height":60,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":10,"y":10,"w":40,"h":40,"bg":[255,0,0,255],"fl":[["invert",1.0]]}]}"#,
+            60.0,
+            60.0,
+        );
+        let p = inverted.get_pixel(30, 30).0;
+        assert!(p[0] < 40 && p[1] > 200, "{p:?}");
     }
 }

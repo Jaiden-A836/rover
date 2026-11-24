@@ -284,14 +284,20 @@ pub fn image_script(id: &str) -> String {
     format!(
         r#"(function() {{
   var el = document.querySelector('[data-rover-id="{id}"]');
+  if (!el) {{
+    var frames = document.querySelectorAll("iframe");
+    for (var f = 0; f < frames.length && !el; f++) {{
+      try {{ el = frames[f].contentDocument.querySelector('[data-rover-id="{id}"]'); }} catch (e) {{}}
+    }}
+  }}
   if (!el) return JSON.stringify({{ kind: "error", message: "missing" }});
   if (el.tagName === "SVG") {{
     var xml = new XMLSerializer().serializeToString(el);
     if (xml.length > 200000) return JSON.stringify({{ kind: "error", message: "svg is too large" }});
     return JSON.stringify({{ kind: "svg", data: xml }});
   }}
-  var bgUrl = el.tagName !== "IMG" ? el.getAttribute("data-rover-bg") : null;
-  if (bgUrl) return JSON.stringify({{ kind: "tainted", src: bgUrl }});
+  var bgUrl = el.getAttribute("data-rover-bg");
+  if (bgUrl && (el.tagName !== "IMG" || !el.naturalWidth)) return JSON.stringify({{ kind: "tainted", src: bgUrl }});
   var img = el.tagName === "IMG" ? el : null;
   if (!img) return JSON.stringify({{ kind: "error", message: "not an image" }});
   if (!img.complete || !img.naturalWidth) return JSON.stringify({{ kind: "pending" }});

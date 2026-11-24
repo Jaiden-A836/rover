@@ -258,6 +258,16 @@ impl BrowserAdapter for FirefoxAdapter {
         parse_extraction(&text)
     }
 
+    async fn page_probe(&mut self, target: &str) -> Result<String, RoverError> {
+        self.require_context(target)?;
+        bidi::evaluate(
+            self.client()?,
+            target,
+            crate::render::script::probe_script(),
+        )
+        .await
+    }
+
     async fn page_scene(
         &mut self,
         target: &str,

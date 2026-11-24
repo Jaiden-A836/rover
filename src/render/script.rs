@@ -3,12 +3,39 @@
 //! It returns geometry, computed colors, text, and image references as JSON.
 //! It never returns pixels of the page. Rover paints from this data.
 
+/// JavaScript that reports whether the page changed since the last scene.
+///
+/// The scene script installs a `MutationObserver` that counts changes. This
+/// reads the counter and how long the page has been quiet.
+pub fn probe_script() -> &'static str {
+    r###"(function() {
+  var r = window.__roverRev || 0, t = window.__roverAt || 0;
+  return JSON.stringify({ rev: r, quiet: t ? Math.round(performance.now() - t) : 100000, on: !!window.__roverObserver });
+})()"###
+}
+
 /// JavaScript that serializes the current document as a scene.
 pub fn scene_script() -> &'static str {
     r###"(function() {
   try {
+    if (!window.__roverObserver && window.MutationObserver) {
+      window.__roverRev = 0;
+      window.__roverObserver = new MutationObserver(function(list) {
+        for (var i = 0; i < list.length; i++) {
+          var m = list[i];
+          if (m.type === "attributes" && (m.attributeName || "").indexOf("data-rover") === 0) continue;
+          window.__roverRev++; window.__roverAt = performance.now();
+          return;
+        }
+      });
+      window.__roverObserver.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true,
+        attributeFilter: ["class", "style", "src", "srcset", "hidden", "href", "value", "open", "aria-hidden", "aria-expanded", "disabled", "checked", "width", "height"] });
+      window.addEventListener("load", function() { window.__roverRev++; window.__roverAt = performance.now(); }, true);
+      window.addEventListener("resize", function() { window.__roverRev++; window.__roverAt = performance.now(); });
+    }
     var MAX_ITEMS = 14000, MAX_TEXT = 9000;
     var sx = window.scrollX || 0, sy = window.scrollY || 0;
+    var OX = sx, OY = sy, posLayer = 0;
     var items = [], hits = [], textCount = 0, seq = 0;
     var cv = document.createElement("canvas"); cv.width = 1; cv.height = 1;
     var cx = cv.getContext("2d", { willReadFrequently: true });
@@ -41,7 +68,7 @@ pub fn scene_script() -> &'static str {
       return id;
     }
     function px(v) { var n = parseFloat(v); return isFinite(n) ? n : 0; }
-    function abs(r) { return { x: r.left + sx, y: r.top + sy, w: r.width, h: r.height }; }
+    function abs(r) { return { x: r.left + OX, y: r.top + OY, w: r.width, h: r.height }; }
     function inter(a, b) {
       if (!a) return b; if (!b) return a;
       var x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
@@ -51,7 +78,7 @@ pub fn scene_script() -> &'static str {
     function push(item, z, clip) {
       if (items.length >= MAX_ITEMS) return;
       if (clip) item.clip = clip;
-      item._z = z; item._n = seq++;
+      item._z = z; item._l = posLayer; item._n = seq++;
       items.push(item);
     }
     function gradient(bgImage, o) {
@@ -68,6 +95,33 @@ pub fn scene_script() -> &'static str {
       var from = col(colors[0]), to = col(colors[colors.length - 1]);
       if (!from || !to) return null;
       return { angle: angle, from: fade(from, o), to: fade(to, o) };
+    }
+    function shadows(value, o) {
+      if (!value || value === "none") return [];
+      var out = [], parts = value.split(/,(?![^(]*\))/);
+      for (var i = 0; i < parts.length && out.length < 4; i++) {
+        var part = parts[i].trim();
+        if (/(^|\s)inset(\s|$)/.test(part)) continue;
+        var cm = /rgba?\([^)]*\)/.exec(part);
+        var c = cm ? col(cm[0]) : null;
+        if (!c) continue;
+        var nums = part.replace(cm[0], "").match(/-?[\d.]+(?:px)?/g) || [];
+        if (nums.length < 2) continue;
+        var v = nums.map(parseFloat);
+        out.push({ dx: v[0], dy: v[1], b: Math.max(0, v[2] || 0), s: v[3] || 0, c: fade(c, o) });
+      }
+      return out;
+    }
+    function filters(value) {
+      if (!value || value === "none") return [];
+      var out = [], re = /(blur|grayscale|brightness|contrast|invert|saturate)\(([^)]*)\)/g, m;
+      while ((m = re.exec(value)) !== null && out.length < 6) {
+        var n = parseFloat(m[2]);
+        if (!isFinite(n)) continue;
+        if (m[2].indexOf("%") >= 0) n = n / 100;
+        out.push([m[1], n]);
+      }
+      return out;
     }
     function urlOf(bgImage) {
       var m = /url\((['"]?)(.*?)\1\)/.exec(bgImage || "");
@@ -127,7 +181,7 @@ pub fn scene_script() -> &'static str {
         if (r.width === 0 && r.height === 0) continue;
         var word = s.substr(m.index, m[0].length);
         if (word.length !== m[0].length) word = m[0];
-        var rx = r.left + sx, ry = r.top + sy;
+        var rx = r.left + OX, ry = r.top + OY;
         if (run && Math.abs(ry - run.y) < Math.max(2, run.h * 0.4) && rx >= run.x + run.w - 1) {
           var gap = rx - (run.x + run.w);
           var spaces = Math.max(1, Math.round(gap / Math.max(1, fs * 0.28)));
@@ -179,10 +233,32 @@ pub fn scene_script() -> &'static str {
       }
     }
     function walk(el, clip, o, z) {
+      var prev = posLayer;
+      walkEl(el, clip, o, z);
+      posLayer = prev;
+    }
+    var frameDepth = 0;
+    function walkFrame(el, rect, clip, o, z) {
+      var doc = null;
+      try { doc = el.contentDocument; } catch (e) {}
+      if (!doc || !doc.body || frameDepth >= 3) return;
+      var cs = getComputedStyle(el);
+      var bl = px(cs.borderLeftWidth), bt = px(cs.borderTopWidth);
+      var view = { x: rect.x + bl, y: rect.y + bt, w: Math.max(0, rect.w - bl - px(cs.borderRightWidth)), h: Math.max(0, rect.h - bt - px(cs.borderBottomWidth)) };
+      var ox = OX, oy = OY;
+      OX = view.x; OY = view.y; frameDepth++;
+      var inner = inter(clip, view);
+      var win = doc.defaultView;
+      var ibg = win ? col(win.getComputedStyle(doc.documentElement).backgroundColor) : null;
+      if (ibg && ibg[3] > 0) push({ t: "box", x: view.x, y: view.y, w: view.w, h: view.h, bg: fade(ibg, o), r: 0, bw: [0,0,0,0], bc: [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]] }, z, inner);
+      try { walk(doc.body, inner, o, z); } catch (e) {}
+      frameDepth--; OX = ox; OY = oy;
+    }
+    function walkEl(el, clip, o, z) {
       if (items.length >= MAX_ITEMS) return;
       var tag = el.tagName;
       if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|META|LINK|TITLE|BASE)$/.test(tag)) return;
-      var cs = getComputedStyle(el);
+      var cs = (el.ownerDocument.defaultView || window).getComputedStyle(el);
       if (cs.display === "none") return;
       var eo = o * (cs.opacity === "" ? 1 : parseFloat(cs.opacity));
       if (eo <= 0.01) return;
@@ -192,6 +268,7 @@ pub fn scene_script() -> &'static str {
       if (cs.position !== "static" && cs.zIndex !== "auto") ez = parseInt(cs.zIndex, 10) || 0;
       if (cs.position === "fixed" && cs.zIndex === "auto") ez = Math.max(ez, 1);
       var hasBox = rect.w > 0 && rect.h > 0;
+      if (cs.position !== "static" || (cs.transform && cs.transform !== "none")) posLayer = Math.max(posLayer, 1);
       var masked = (cs.maskImage && cs.maskImage !== "none") || (cs.webkitMaskImage && cs.webkitMaskImage !== "none");
       if (visible && hasBox && !masked) {
         var bg = fade(col(cs.backgroundColor), eo);
@@ -204,9 +281,10 @@ pub fn scene_script() -> &'static str {
         for (var j = 0; j < 4; j++) if (!bc[j]) bc[j] = [0, 0, 0, 0];
         var hasBorder = bw[0] + bw[1] + bw[2] + bw[3] > 0;
         var radius = Math.max(px(cs.borderTopLeftRadius), px(cs.borderTopRightRadius));
-        if ((bg && bg[3] > 0) || grad || hasBorder) {
+        var sh = shadows(cs.boxShadow, eo), fl = filters(cs.filter);
+        if ((bg && bg[3] > 0) || grad || hasBorder || sh.length) {
           push({ t: "box", x: rect.x, y: rect.y, w: rect.w, h: rect.h, bg: bg && bg[3] > 0 ? bg : null,
-                 grad: grad, r: radius, bw: bw, bc: bc }, ez, clip);
+                 grad: grad, r: radius, bw: bw, bc: bc, sh: sh, fl: fl }, ez, clip);
         }
         var bgUrl = urlOf(bgImage);
         if (bgUrl && tag !== "IMG") {
@@ -214,17 +292,25 @@ pub fn scene_script() -> &'static str {
           var size = cs.backgroundSize;
           push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: bgUrl,
                  fit: size === "cover" ? "cover" : (size === "contain" ? "contain" : (size === "auto" || size === "auto auto" ? "none" : "fill")),
-                 r: radius, o: eo }, ez, clip);
+                 r: radius, o: eo, fl: fl }, ez, clip);
         }
         if (tag === "IMG") {
+          if (el.loading === "lazy" && !el.complete) { try { el.loading = "eager"; } catch (e) {} }
           var src = el.currentSrc || el.src || "";
-          if (src && el.naturalWidth > 0) {
+          var lazy = el.getAttribute("data-src") || el.getAttribute("data-lazy-src") || el.getAttribute("data-original") || el.getAttribute("data-lazy");
+          var loaded = el.naturalWidth > 0 && src && src.indexOf("data:image/gif") !== 0;
+          if (!loaded && lazy) {
+            try { src = new URL(lazy, document.baseURI).href; el.setAttribute("data-rover-bg", src); loaded = true; } catch (e) {}
+          } else if (!loaded && src && !el.complete) {
+            loaded = true;
+          }
+          if (src && loaded) {
             var id = ensureId(el);
             if (src.length > 2000) src = "rover-image:" + id;
             var fit = cs.objectFit;
             push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: id, src: src,
                    fit: fit === "cover" ? "cover" : (fit === "contain" || fit === "scale-down" ? "contain" : (fit === "none" ? "none" : "fill")),
-                   r: radius, o: eo }, ez, clip);
+                   r: radius, o: eo, fl: fl }, ez, clip);
           }
         } else if (tag === "svg" || tag === "SVG") {
           var sid = ensureId(el);
@@ -247,6 +333,7 @@ pub fn scene_script() -> &'static str {
       if (cs.overflowX !== "visible" || cs.overflowY !== "visible") {
         if (tag !== "HTML" && tag !== "BODY" && hasBox) childClip = inter(clip, rect);
       }
+      if (tag === "IFRAME" && hasBox && visible) { walkFrame(el, rect, childClip, eo, ez); return; }
       if (tag === "IFRAME" || tag === "OBJECT" || tag === "EMBED" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" && false) return;
       for (var n = el.firstChild; n; n = n.nextSibling) {
         if (n.nodeType === 3) {
@@ -273,11 +360,11 @@ pub fn scene_script() -> &'static str {
     if (!bgEl || bgEl[3] === 0) bgEl = document.body ? col(getComputedStyle(document.body).backgroundColor) : null;
     if (!bgEl || bgEl[3] === 0) bgEl = [255, 255, 255, 255];
     if (document.body) walk(document.body, null, 1, 0);
-    items.sort(function(a, b) { return a._z !== b._z ? a._z - b._z : a._n - b._n; });
-    for (var q = 0; q < items.length; q++) { delete items[q]._z; delete items[q]._n; }
+    items.sort(function(a, b) { return a._z !== b._z ? a._z - b._z : (a._l !== b._l ? a._l - b._l : a._n - b._n); });
+    for (var q = 0; q < items.length; q++) { delete items[q]._z; delete items[q]._l; delete items[q]._n; }
     var width = Math.max(1, window.innerWidth || root.clientWidth || 1);
     var height = Math.max(root.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0);
-    return JSON.stringify({ width: width, height: height, bg: bgEl, items: items, hits: hits });
+    return JSON.stringify({ width: width, height: height, bg: bgEl, rev: window.__roverRev || 0, items: items, hits: hits });
   } catch (e) {
     return JSON.stringify({ width: 0, height: 0, items: [], error: String(e) });
   }

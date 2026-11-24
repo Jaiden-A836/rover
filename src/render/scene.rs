@@ -32,7 +32,7 @@ impl Rect {
 }
 
 /// A linear gradient between two colors.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Gradient {
     /// CSS angle in degrees. 180 runs top to bottom.
     pub angle: f32,
@@ -43,7 +43,7 @@ pub struct Gradient {
 }
 
 /// One thing to paint, in paint order.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "t")]
 pub enum Item {
     /// A background and border box.
@@ -67,6 +67,12 @@ pub enum Item {
         /// Border colors in the same order.
         #[serde(default)]
         bc: [Rgba; 4],
+        /// Outer box shadows, painted below the box.
+        #[serde(default)]
+        sh: Vec<Shadow>,
+        /// CSS filter functions applied to this box: name and amount.
+        #[serde(default)]
+        fl: Vec<(String, f32)>,
         /// Clip rectangle from an ancestor.
         #[serde(default)]
         clip: Option<Rect>,
@@ -122,10 +128,32 @@ pub enum Item {
         /// Opacity from 0 to 1.
         #[serde(default = "one")]
         o: f32,
+        /// CSS filter functions applied to this image: name and amount.
+        #[serde(default)]
+        fl: Vec<(String, f32)>,
         /// Clip rectangle from an ancestor.
         #[serde(default)]
         clip: Option<Rect>,
     },
+}
+
+/// One outer `box-shadow` layer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Shadow {
+    /// Horizontal offset.
+    #[serde(default)]
+    pub dx: f32,
+    /// Vertical offset.
+    #[serde(default)]
+    pub dy: f32,
+    /// Blur radius.
+    #[serde(default)]
+    pub b: f32,
+    /// Spread distance.
+    #[serde(default)]
+    pub s: f32,
+    /// Color.
+    pub c: Rgba,
 }
 
 fn default_weight() -> u32 {
@@ -146,7 +174,7 @@ impl Item {
 }
 
 /// Something the user can click or type into.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Hit {
     /// Bounds.
     #[serde(flatten)]
@@ -164,7 +192,7 @@ pub struct Hit {
 }
 
 /// Everything needed to paint a page.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Scene {
     /// Layout width in CSS pixels.
     pub width: f32,
@@ -178,6 +206,9 @@ pub struct Scene {
     /// Clickable regions in document order.
     #[serde(default)]
     pub hits: Vec<Hit>,
+    /// Page change counter when this scene was read.
+    #[serde(default)]
+    pub rev: u64,
 }
 
 fn white() -> Rgba {

@@ -13,8 +13,10 @@ use std::sync::Arc;
 pub const MAX_BYTES: usize = 3_000_000;
 /// Longest edge after decoding an inline image, in pixels.
 const MAX_EDGE: u32 = 640;
-/// Cached bitmaps. Each one is already limited to [`MAX_EDGE`].
-const CACHE_CAP: usize = 16;
+/// Decoded pixels kept in memory, in bytes. Old, unused images are dropped first.
+const CACHE_BUDGET: usize = 192 * 1024 * 1024;
+/// Failed or pending slots kept besides decoded images.
+const SLOT_CAP: usize = 2048;
 
 /// What Rover knows about one image URL.
 #[derive(Clone)]
@@ -35,6 +37,32 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
+    /// Number of fetches in progress.
+    pub fn pending(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot, ImageSlot::Pending))
+            .count()
+    }
+
+    /// Mark an image as recently used so it is dropped last.
+    pub fn touch(&mut self, src: &str) {
+        if self.slots.contains_key(src) {
+            self.order.retain(|item| item != src);
+            self.order.push_back(src.to_string());
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.slots
+            .values()
+            .map(|slot| match slot {
+                ImageSlot::Ready(image) => image.as_bytes().len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Current slot, if this source has been requested.
     pub fn get(&self, src: &str) -> Option<&ImageSlot> {
         self.slots.get(src)
@@ -70,13 +98,26 @@ impl ImageCache {
             self.slots.insert(src.to_string(), slot);
             return;
         }
-        while self.order.len() >= CACHE_CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.slots.remove(&old);
-            }
-        }
         self.order.push_back(src.to_string());
         self.slots.insert(src.to_string(), slot);
+        self.trim(src);
+    }
+
+    /// Drop the least recently used slots until the budget holds.
+    fn trim(&mut self, keep: &str) {
+        let mut bytes = self.bytes();
+        let mut index = 0;
+        while (bytes > CACHE_BUDGET || self.order.len() > SLOT_CAP) && index < self.order.len() {
+            let old = self.order[index].clone();
+            if old == keep || matches!(self.slots.get(&old), Some(ImageSlot::Pending)) {
+                index += 1;
+                continue;
+            }
+            self.order.remove(index);
+            if let Some(ImageSlot::Ready(image)) = self.slots.remove(&old) {
+                bytes = bytes.saturating_sub(image.as_bytes().len());
+            }
+        }
     }
 }
 
@@ -255,16 +296,19 @@ mod tests {
     }
 
     #[test]
-    fn cache_drops_the_oldest_image() {
+    fn cache_keeps_many_small_images_and_drops_the_oldest_over_budget() {
         let mut cache = ImageCache::default();
-        for index in 0..CACHE_CAP + 2 {
-            cache.insert_failed(&format!("https://example.com/{index}"), "missing".into());
+        for index in 0..100 {
+            let image = Arc::new(DynamicImage::new_rgba8(8, 8));
+            cache.insert_ready(&format!("https://example.com/{index}"), image);
+        }
+        assert!(cache.get("https://example.com/0").is_some());
+        let big = Arc::new(DynamicImage::new_rgba8(4096, 4096));
+        for index in 0..4 {
+            cache.insert_ready(&format!("https://example.com/big{index}"), big.clone());
         }
         assert!(cache.get("https://example.com/0").is_none());
-        assert!(
-            cache
-                .get(&format!("https://example.com/{}", CACHE_CAP + 1))
-                .is_some()
-        );
+        assert!(cache.get("https://example.com/big3").is_some());
+        assert!(cache.bytes() <= CACHE_BUDGET + 4096 * 4096 * 4);
     }
 }

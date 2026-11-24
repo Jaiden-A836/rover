@@ -208,6 +208,25 @@ cargo build --release
 
 ## Limitations
 
-- Rover does not ship a browser and does not render HTML itself. It needs an installed Chromium-family browser or Firefox to read pages, and shows a text and image view of them. The painter does not support box shadows, CSS masks, filters, or iframes, and orders overlapping elements only by z-index and document order, so some pages differ from a normal browser. The drawn view needs a terminal with Kitty, iTerm2, or Sixel graphics.
+- Rover does not ship a browser. It needs an installed Chromium-family browser or Firefox to run the page's HTML, CSS and JavaScript headlessly. Rover paints the result itself.
+- Supported painting: backgrounds, two-stop gradients, borders, rounded corners, outer box shadows, text, images (including lazy-loaded ones), SVG, canvas, form controls, same-origin iframes, and the CSS filters blur, grayscale, brightness, contrast, invert and saturate on boxes and images.
+- Not supported: CSS masks (masked boxes are skipped), inset shadows, text shadows, filters on text, cross-origin iframes, video playback, and exact stacking order. Overlap is ordered by z-index, then positioned or transformed elements, then document order.
+- Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again.
+- Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing), and repaints only when the layout differs.
+- The drawn view needs a terminal with Kitty, iTerm2, or Sixel graphics. Other terminals use the text view.
+
+## Testing the drawn view by hand
+
+Automated tests cover the layout reader (against a real headless Chromium), the painter, and the escape sequences each protocol produces. They do not run inside Kitty, iTerm2 or a Sixel terminal. To check a terminal yourself:
+
+1. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later. Rover shows the page as drawn pixels; in any other terminal it shows the text view.
+2. Open `https://en.wikipedia.org/wiki/Terminal_emulator`. Check the text, the logo and the thumbnails.
+3. Scroll with `j`, `k`, space and the mouse wheel to the bottom and back. Images further down should appear as you approach them.
+4. Press `j` and `k` and check that the orange outline moves between links. Press `enter` on a link. Click a link and a form field with the mouse.
+5. Resize the window. The page should reflow after a moment.
+6. Open a page that changes by itself, for example `https://time.is`. The text should update about once a second.
+7. Press `f2` to switch to the text view and back.
+
+Note the terminal, its version, and anything that looks wrong.
 - Download completion is reported. Byte-by-byte progress is not.
 - Quit from the terminal.

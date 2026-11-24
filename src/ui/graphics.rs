@@ -166,4 +166,46 @@ mod tests {
         assert!(!graphics.draws_pixels());
         assert_eq!(graphics.label(), "text");
     }
+
+    /// Paint one image through a protocol and return the escape text it wrote
+    /// into the terminal buffer. This checks the encoder, not a real terminal.
+    fn escapes(protocol: ProtocolType) -> String {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(protocol);
+        let mut graphics = Graphics::from_picker(picker);
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([200, 30, 30, 255]),
+        ));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                assert!(graphics.paint(frame, Rect::new(0, 0, 10, 4), "k", &image));
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn kitty_writes_graphics_protocol_escapes() {
+        assert!(escapes(ProtocolType::Kitty).contains("\x1b_G"));
+    }
+
+    #[test]
+    fn iterm2_writes_inline_image_escapes() {
+        assert!(escapes(ProtocolType::Iterm2).contains("\x1b]1337;File="));
+    }
+
+    #[test]
+    fn sixel_writes_sixel_escapes() {
+        assert!(escapes(ProtocolType::Sixel).contains("\x1bP"));
+    }
 }

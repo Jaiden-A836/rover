@@ -72,6 +72,11 @@ pub trait BrowserAdapter: Send {
         height: u32,
     ) -> Result<String, RoverError>;
 
+    /// Ask whether the page changed since the last scene, as JSON text.
+    ///
+    /// This is a few bytes of counters, not a layout read.
+    async fn page_probe(&mut self, target: &str) -> Result<String, RoverError>;
+
     /// Perform a user action in the page.
     async fn interact(
         &mut self,

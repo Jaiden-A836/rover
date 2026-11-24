@@ -85,6 +85,11 @@ pub enum EngineCommand {
         /// Pixel delta.
         delta_y: i32,
     },
+    /// Ask whether the page changed since its last scene.
+    Probe {
+        /// Rover tab id.
+        tab: String,
+    },
     /// Read the page layout for Rover's renderer.
     Scene {
         /// Rover tab id.
@@ -153,6 +158,15 @@ pub enum EngineEvent {
         state: PageState,
         /// Extracted content.
         content: PageContent,
+    },
+    /// How much the page has changed, and how long it has been quiet.
+    Probe {
+        /// Rover tab id.
+        tab: String,
+        /// Change counter.
+        rev: u64,
+        /// Milliseconds since the last change.
+        quiet: u64,
     },
     /// The page layout for Rover's renderer.
     Scene {
@@ -360,6 +374,22 @@ async fn dispatch(
             let target = target_of(tabs, &tab)?;
             adapter.scroll(&target, delta_y).await?;
             publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Probe { tab } => {
+            let target = target_of(tabs, &tab)?;
+            let text = adapter.page_probe(&target).await?;
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let _ = events.send(EngineEvent::Probe {
+                tab,
+                rev: value
+                    .get("rev")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                quiet: value
+                    .get("quiet")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            });
         }
         EngineCommand::Scene { tab, width, height } => {
             let target = target_of(tabs, &tab)?;

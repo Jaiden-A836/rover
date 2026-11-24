@@ -41,7 +41,7 @@ use ratatui::layout::Position;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Which sidebar is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +225,10 @@ pub struct App {
     raster_busy: bool,
     raster_dirty: bool,
     scene_busy: bool,
+    probe_busy: bool,
+    /// When the page layout was last read, and how many reads in a row changed it.
+    scene_at: Instant,
+    scene_churn: u32,
     scene_tried: std::collections::HashSet<String>,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
@@ -339,6 +343,9 @@ impl App {
             raster_busy: false,
             raster_dirty: false,
             scene_busy: false,
+            probe_busy: false,
+            scene_at: Instant::now(),
+            scene_churn: 0,
             scene_tried: std::collections::HashSet::new(),
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
@@ -523,7 +530,8 @@ impl App {
             self.after_draw();
             self.set_window_title();
             let loading = self.is_loading();
-            let wait = if matches!(self.mode, Mode::Prompt(_)) || loading {
+            let wait = if matches!(self.mode, Mode::Prompt(_)) || loading || self.rendered_active()
+            {
                 Duration::from_millis(500)
             } else {
                 Duration::from_secs(2)
@@ -549,6 +557,8 @@ impl App {
                     self.tick = self.tick.wrapping_add(1);
                     if loading {
                         self.refresh_scene();
+                    } else {
+                        self.probe_page();
                     }
                     if self.connected && (!loading || self.tick % 16 == 0) {
                         self.send(EngineCommand::Health);
@@ -846,6 +856,7 @@ impl App {
                 content,
             } => self.install_page(tab, state, content),
             EngineEvent::Scene { tab, scene } => self.install_scene(tab, *scene),
+            EngineEvent::Probe { tab, rev, quiet } => self.on_probe(&tab, rev, quiet),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::Download { update } => {
                 self.downloads.upsert(update);
@@ -2272,36 +2283,69 @@ impl App {
         });
     }
 
+    /// Ask the page, cheaply, whether JavaScript changed it.
+    fn probe_page(&mut self) {
+        if !self.rendered_active() || self.probe_busy || self.scene_busy || !self.connected {
+            return;
+        }
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.scene.is_none() {
+            return;
+        }
+        self.probe_busy = true;
+        let id = tab.id.clone();
+        self.send(EngineCommand::Probe { tab: id });
+    }
+
+    fn on_probe(&mut self, id: &str, rev: u64, quiet: u64) {
+        self.probe_busy = false;
+        let Some(tab) = self.tabs.current().filter(|tab| tab.id == id) else {
+            return;
+        };
+        let Some(scene) = &tab.scene else {
+            return;
+        };
+        // Wait for the page to settle, and read less often while it keeps changing.
+        let gap = Duration::from_millis(1000 * (1 + u64::from(self.scene_churn.min(3))));
+        if scene.rev != rev && quiet >= 300 && self.scene_at.elapsed() >= gap {
+            self.refresh_scene();
+        }
+    }
+
     fn install_scene(&mut self, id: String, scene: Scene) {
         self.scene_busy = false;
-        let scene = Arc::new(scene);
-        let mut jobs = Vec::new();
-        for (element, src) in scene.image_sources() {
-            if self.images.get(&src).is_some() {
-                continue;
-            }
-            if src.starts_with("data:") {
-                match media::decode_data_url(&src) {
-                    Ok(image) => self.images.insert_ready(&src, Arc::new(image)),
-                    Err(err) => self.images.insert_failed(&src, err),
-                }
-                continue;
-            }
-            if element.is_empty() {
-                continue;
-            }
-            self.images.insert_pending(&src);
-            jobs.push((element, src));
-            if jobs.len() >= 80 {
-                break;
-            }
-        }
-        for chunk in jobs.chunks(6) {
-            self.send(EngineCommand::FetchImages {
-                tab: id.clone(),
-                images: chunk.to_vec(),
+        let unchanged = self
+            .tabs
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.scene.as_ref())
+            .is_some_and(|old| {
+                old.width == scene.width
+                    && old.height == scene.height
+                    && old.bg == scene.bg
+                    && old.items == scene.items
+                    && old.hits == scene.hits
             });
+        self.scene_at = Instant::now();
+        if unchanged {
+            // Only the counter moved. Keep the painted band.
+            self.scene_churn = 0;
+            if let Some(old) = self
+                .tabs
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.scene.as_mut())
+            {
+                Arc::make_mut(old).rev = scene.rev;
+            }
+            return;
         }
+        self.scene_churn = self.scene_churn.saturating_add(1);
+        let scene = Arc::new(scene);
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.scene = Some(scene);
         }
@@ -2334,6 +2378,72 @@ impl App {
         }
     }
 
+    /// Fetch the images near the viewport, nearest first, a few at a time.
+    ///
+    /// Images far from the view are not loaded until the reader scrolls toward
+    /// them, and the cache drops the least recently used ones over its budget.
+    fn request_scene_images(&mut self) {
+        const IN_FLIGHT: usize = 8;
+        let Some(geom) = self.page_geom else {
+            return;
+        };
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        let Some(scene) = tab.scene.clone() else {
+            return;
+        };
+        let id = tab.id.clone();
+        let (from, to) = (tab.view_y - geom.vh * 2.0, tab.view_y + geom.vh * 3.0);
+        let centre = tab.view_y + geom.vh / 2.0;
+        let mut wanted: Vec<(f32, String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in &scene.items {
+            let crate::render::scene::Item::Image { rect, id, src, .. } = item else {
+                continue;
+            };
+            if src.is_empty() || !rect.touches_span(from, to) || !seen.insert(src.as_str()) {
+                continue;
+            }
+            self.images.touch(src);
+            if self.images.get(src).is_some() {
+                continue;
+            }
+            if src.starts_with("data:") {
+                match media::decode_data_url(src) {
+                    Ok(image) => self.images.insert_ready(src, Arc::new(image)),
+                    Err(err) => self.images.insert_failed(src, err),
+                }
+                self.raster_dirty = true;
+                continue;
+            }
+            if id.is_empty() {
+                continue;
+            }
+            let distance = (rect.y + rect.h / 2.0 - centre).abs();
+            wanted.push((distance, id.clone(), src.clone()));
+        }
+        let room = IN_FLIGHT.saturating_sub(self.images.pending());
+        if room == 0 || wanted.is_empty() {
+            return;
+        }
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let jobs: Vec<(String, String)> = wanted
+            .into_iter()
+            .take(room)
+            .map(|(_, element, src)| (element, src))
+            .collect();
+        for (_, src) in &jobs {
+            self.images.insert_pending(src);
+        }
+        for chunk in jobs.chunks(4) {
+            self.send(EngineCommand::FetchImages {
+                tab: id.clone(),
+                images: chunk.to_vec(),
+            });
+        }
+    }
+
     /// Work that depends on what the last draw placed on screen.
     fn after_draw(&mut self) {
         if self.can_render() && !self.scene_busy && self.connected {
@@ -2360,6 +2470,7 @@ impl App {
         if stale_width {
             self.refresh_scene();
         }
+        self.request_scene_images();
         self.spawn_raster();
     }
 
@@ -2751,6 +2862,31 @@ mod tests {
         assert_ne!(cell.bg, ratatui::style::Color::Reset);
         app.page_click(geom.area.x + 1, geom.area.y + 1, false);
         assert!(app.rendered_active());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_scene_does_not_repaint() {
+        let root = std::env::temp_dir().join(format!("rover-render-{}", uuid::Uuid::new_v4()));
+        let mut app = App::open(root.clone(), None, false).expect("app");
+        app.install_tab("t1".into(), "https://example.test/".into(), "Test".into());
+        let json = r#"{"width":800,"height":900,"rev":1,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":800,"h":100,"bg":[1,2,3,255]}]}"#;
+        app.install_scene("t1".into(), Scene::parse(json).expect("scene"));
+        app.raster_dirty = false;
+        let same = json.replace(r#""rev":1"#, r#""rev":2"#);
+        app.install_scene("t1".into(), Scene::parse(&same).expect("scene"));
+        assert!(!app.raster_dirty, "same items keep the painted band");
+        assert_eq!(
+            app.tabs
+                .current()
+                .and_then(|t| t.scene.as_ref())
+                .map(|s| s.rev),
+            Some(2)
+        );
+        let changed = same.replace("[1,2,3,255]", "[9,9,9,255]");
+        app.install_scene("t1".into(), Scene::parse(&changed).expect("scene"));
+        assert!(app.raster_dirty);
         let _ = std::fs::remove_dir_all(root);
     }
 }

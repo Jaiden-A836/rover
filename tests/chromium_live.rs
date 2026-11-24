@@ -947,3 +947,73 @@ async fn inline_svg_icons_keep_symbols_and_inherited_paint() {
         "the symbol is drawn in the page's fill color: {center:?}"
     );
 }
+
+/// Controlled layouts: a full-width header, a centered fixed-width container
+/// and two columns land where the browser put them, across the whole
+/// requested width, and the painted pixels agree.
+#[tokio::test]
+async fn layouts_use_the_whole_requested_viewport() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::paint::{BandRequest, paint_band};
+    use rover::render::scene::Scene;
+    use std::collections::HashMap;
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    let html = r#"<!DOCTYPE html><html><body style="margin:0;background:rgb(250,250,250)">
+      <div style="height:40px;background:rgb(10,20,30)"></div>
+      <div style="width:800px;margin:20px auto;height:100px;background:rgb(200,10,10)"></div>
+      <div style="display:flex;height:80px"><div style="flex:1;background:rgb(10,200,10)"></div><div style="flex:1;background:rgb(10,10,200)"></div></div>
+    </body></html>"#;
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let url = format!("data:text/html,{}", urlencoding::encode(html));
+    let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 1600, 700)
+        .await
+        .expect("scene");
+    let _ = launched.adapter.disconnect().await;
+    let scene = Scene::parse(&text).expect("parse");
+    assert_eq!(scene.width, 1600.0, "layout uses the requested width");
+    let band = paint_band(&BandRequest {
+        scene: std::sync::Arc::new(scene.clone()),
+        images: HashMap::new(),
+        top: 0.0,
+        height: 300.0,
+        scale: 1.0,
+        fonts: None,
+    })
+    .expect("paint");
+    let image = band.image.to_rgba8();
+    let at = |x: u32, y: u32| {
+        let p = image.get_pixel(x, y);
+        [p[0], p[1], p[2]]
+    };
+    assert_eq!(at(1590, 10), [10, 20, 30], "header spans the full width");
+    assert_eq!(at(800, 100), [200, 10, 10], "container is centered");
+    assert_eq!(
+        at(390, 100),
+        [250, 250, 250],
+        "margin is left of the container"
+    );
+    assert_eq!(
+        at(1210, 100),
+        [250, 250, 250],
+        "margin is right of the container"
+    );
+    assert_eq!(at(400, 180), [10, 200, 10], "first column");
+    assert_eq!(at(1200, 180), [10, 10, 200], "second column");
+}

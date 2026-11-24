@@ -224,7 +224,7 @@ What is tested without a graphics terminal: the layout reader runs against a rea
 
 To check a terminal yourself:
 
-1. Run `rover --check-graphics` in the terminal. It prints the protocol it detected and draws a test card: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border. Resize the window and the card should rescale. `graphics: text` means the terminal answered no protocol.
+1. Run `rover --check-graphics` in the terminal. It prints the protocol it detected, the cell size in pixels, and the size in cells (the page is laid out at the terminal's pixel width divided by its density, which Rover takes from the cell height: 16 pixels is one-to-one) and draws a test card: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border. Resize the window and the card should rescale. `graphics: text` means the terminal answered no protocol.
 2. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later.
 3. Open `https://en.wikipedia.org/wiki/Terminal_emulator`. Check the text, the logo and the thumbnails.
 4. Scroll with `j`, `k`, space and the mouse wheel to the bottom and back. Images further down should appear as you approach them, without flicker.

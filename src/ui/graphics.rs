@@ -5,6 +5,7 @@
 //! blocks. Rover does not require a particular emulator.
 
 use image::DynamicImage;
+use image::imageops::FilterType;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -46,8 +47,12 @@ pub fn check_card() -> std::io::Result<&'static str> {
             let [top, rest] =
                 Layout::vertical([Constraint::Length(4), Constraint::Min(4)]).areas(frame.area());
             let help = format!(
-                "Graphics protocol detected: {}\nExpected: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border, no gaps or tearing.\nResize the window: the card should rescale. Press any key to quit.",
-                graphics.label()
+                "Graphics protocol detected: {} (cell {}x{} px, {}x{} cells)\nExpected: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border, no gaps or tearing.\nResize the window: the card should rescale. Press any key to quit.",
+                graphics.label(),
+                graphics.cell_size().map_or(0, |c| c.0),
+                graphics.cell_size().map_or(0, |c| c.1),
+                frame.area().width,
+                frame.area().height
             );
             frame.render_widget(Paragraph::new(help), top);
             if !graphics.paint(frame, rest, "card", &card) {
@@ -172,7 +177,7 @@ impl Graphics {
             return false;
         };
         frame.render_stateful_widget(
-            StatefulImage::new().resize(Resize::Fit(None)),
+            StatefulImage::new().resize(Resize::Scale(Some(FilterType::Triangle))),
             area,
             protocol,
         );
@@ -258,6 +263,35 @@ mod tests {
             .collect()
     }
 
+    /// A drawing smaller than its area (a small band on a very wide or
+    /// high-density terminal) must be enlarged to the whole area. `Resize::Fit`
+    /// left it at its own size in the top-left corner.
+    #[test]
+    fn small_drawings_fill_their_whole_area() {
+        let mut graphics = Graphics::halfblocks();
+        // The same shape as the 40x20 cell area, a tenth of its size.
+        let (cell_w, cell_h) = graphics.cell_size().unwrap();
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            u32::from(cell_w) * 4,
+            u32::from(cell_h) * 2,
+            image::Rgba([200, 30, 30, 255]),
+        ));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                assert!(graphics.paint(frame, Rect::new(0, 0, 40, 20), "small", &image));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let corner = &buffer[(39, 19)];
+        assert_eq!(
+            corner.bg,
+            ratatui::style::Color::Rgb(200, 30, 30),
+            "the far corner is drawn"
+        );
+    }
+
     #[test]
     fn kitty_writes_graphics_protocol_escapes() {
         assert!(escapes(ProtocolType::Kitty).contains("\x1b_G"));
@@ -307,8 +341,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(width_height, Some((Some(70), Some(80))));
-        assert!(bytes >= 70 * 80 * 4, "all RGBA bytes arrive: {bytes}");
+        assert_eq!(width_height, Some((Some(80), Some(80))));
+        assert!(bytes >= 80 * 80 * 4, "all RGBA bytes arrive: {bytes}");
     }
 
     #[test]
@@ -327,12 +361,12 @@ mod tests {
                 _ => None,
             })
             .expect("an iTerm2 inline image");
-        assert_eq!(file.width, ITermDimension::Pixels(70));
+        assert_eq!(file.width, ITermDimension::Pixels(80));
         assert_eq!(file.height, ITermDimension::Pixels(80));
         let decoded = image::load_from_memory(&file.data)
             .expect("a PNG")
             .to_rgba8();
-        assert_eq!(decoded.dimensions(), (70, 80));
+        assert_eq!(decoded.dimensions(), (80, 80));
         assert_eq!(decoded.get_pixel(30, 30).0, [200, 30, 30, 255]);
     }
 
@@ -348,7 +382,7 @@ mod tests {
             .expect("a sixel image");
         assert_eq!(
             (sixel.pixel_width, sixel.pixel_height),
-            (Some(70), Some(80))
+            (Some(80), Some(80))
         );
         assert!(!sixel.data.is_empty());
     }

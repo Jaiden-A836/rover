@@ -2291,10 +2291,8 @@ impl App {
 
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
-        let (cell_w, cell_h) = self.graphics.cell_size().unwrap_or((8, 16));
-        let width = (u32::from(self.term_cols) * u32::from(cell_w)).clamp(800, 1440);
-        let height = (u32::from(self.term_rows) * u32::from(cell_h)).clamp(600, 1200);
-        (width, height)
+        let cell = self.graphics.cell_size().unwrap_or((8, 16));
+        layout_viewport(self.term_cols, self.term_rows, cell)
     }
 
     fn refresh_scene(&mut self) {
@@ -2871,9 +2869,39 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// CSS size of the page's window for a terminal of `cols` x `rows` cells.
+///
+/// A terminal cell is about 8x16 CSS pixels on an ordinary screen, so a cell
+/// twice that size means a high-density screen and the page is laid out at
+/// half the pixel width, as a browser window would be. Without this a wide
+/// terminal got a page laid out at a fixed 1440 pixels, stretched to fit.
+pub fn layout_viewport(cols: u16, rows: u16, cell: (u16, u16)) -> (u32, u32) {
+    let density = (f32::from(cell.1) / 16.0).clamp(1.0, 3.0);
+    let css = |cells: u16, pixels: u16, low: f32, high: f32| {
+        ((f32::from(cells) * f32::from(pixels) / density).round()).clamp(low, high) as u32
+    };
+    (
+        css(cols, cell.0, 800.0, 2560.0),
+        css(rows, cell.1, 600.0, 1600.0),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn layout_follows_the_terminal_pixel_size_and_density() {
+        // 8x16 cells: one CSS pixel per terminal pixel.
+        assert_eq!(layout_viewport(160, 50, (8, 16)), (1280, 800));
+        // Cells twice the size are a high-density screen: same layout, twice
+        // the pixels, instead of a smaller page stretched to the window.
+        assert_eq!(layout_viewport(160, 50, (16, 32)), (1280, 800));
+        // A wide window is used, not capped at 1440.
+        assert_eq!(layout_viewport(300, 60, (14, 28)).0, 2400);
+        // Small terminals still get a desktop-width page.
+        assert_eq!(layout_viewport(60, 20, (8, 16)), (800, 600));
+    }
+
     use super::*;
     use ratatui::backend::TestBackend;
 

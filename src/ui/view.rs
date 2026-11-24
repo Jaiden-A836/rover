@@ -850,7 +850,7 @@ fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) ->
     let px_h = f32::from(area.height) * f32::from(cell_h);
     let vw = scene.width;
     let vh = vw * px_h / px_w;
-    let scale = (px_w / vw).clamp(0.5, 2.0);
+    let scale = (px_w / vw).clamp(0.5, 3.0);
     tab.view_y = tab.view_y.clamp(0.0, (scene.height - vh).max(0.0));
     let view_y = tab.view_y;
     let selected = tab.selected;

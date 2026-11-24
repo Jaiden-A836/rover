@@ -143,8 +143,10 @@ impl FontBook {
                 continue;
             }
             for (weight, italic) in wanted {
+                // Among equally good rules the page's later one wins, as in CSS.
                 let Some(best) = ours
                     .iter()
+                    .rev()
                     .filter(|rule| rule.source().is_some())
                     .min_by_key(|rule| rule.distance(*weight, *italic))
                 else {
@@ -545,6 +547,20 @@ mod tests {
         let mut book = FontBook::default();
         assert!(!book.insert_font("https://x/v.woff2", Some(font)));
         assert!(book.insert_font("https://x/ok.woff2", Some(vec![0, 1, 0, 0, 0, 0, 0, 0])));
+    }
+
+    #[test]
+    fn a_later_rule_for_the_same_face_wins() {
+        let scene = Scene::parse(
+            r#"{"width":100,"height":50,"fonts":[
+              {"family":"Dup","src":[["https://x/first.woff2","woff2"]]},
+              {"family":"Dup","src":[["https://x/second.woff2","woff2"]]}],
+              "items":[{"t":"text","x":0,"y":0,"w":50,"h":10,"s":"hi","fs":12,"fw":400,
+                        "ff":"Dup, serif","c":[0,0,0,255]}]}"#,
+        )
+        .unwrap();
+        let plan = FontBook::default().plan(&scene);
+        assert_eq!(plan.fonts, vec!["https://x/second.woff2".to_string()]);
     }
 
     #[test]

@@ -208,7 +208,9 @@ impl FontBook {
     /// Record a decoded font file. Returns whether it is usable.
     pub fn insert_font(&mut self, url: &str, data: Option<Vec<u8>>) -> bool {
         self.pending.remove(url);
-        let Some(data) = data else {
+        // Variable-component fonts (VARC) build glyphs from parts the painter's
+        // font engine cannot assemble, so their letters would be missing.
+        let Some(data) = data.filter(|data| !has_table(data, b"VARC")) else {
             self.failed.insert(url.to_string());
             return false;
         };
@@ -284,6 +286,17 @@ impl FontBook {
         self.built = Some((key, db.clone()));
         Some(db)
     }
+}
+
+/// True when the font has a table with this tag.
+pub fn has_table(sfnt: &[u8], tag: &[u8; 4]) -> bool {
+    let Some(count) = sfnt
+        .get(4..6)
+        .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    else {
+        return false;
+    };
+    (0..count).any(|n| sfnt.get(12 + n * 16..16 + n * 16) == Some(&tag[..]))
 }
 
 /// A font file as plain TrueType or OpenType bytes, whatever it was wrapped in.
@@ -520,6 +533,18 @@ mod tests {
         );
         assert_eq!(rule(100, 900, false).distance(650, false), 0);
         assert!(rule(400, 400, true).distance(400, false) >= 400);
+    }
+
+    #[test]
+    fn fonts_the_painter_cannot_draw_are_refused() {
+        let mut font = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        font.extend_from_slice(b"VARC");
+        font.extend_from_slice(&[0; 12]);
+        assert!(has_table(&font, b"VARC"));
+        assert!(!has_table(&font, b"glyf"));
+        let mut book = FontBook::default();
+        assert!(!book.insert_font("https://x/v.woff2", Some(font)));
+        assert!(book.insert_font("https://x/ok.woff2", Some(vec![0, 1, 0, 0, 0, 0, 0, 0])));
     }
 
     #[test]

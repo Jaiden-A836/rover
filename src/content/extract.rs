@@ -278,9 +278,67 @@ pub enum ImagePayload {
     Error(String),
 }
 
+/// Turns an inline `<svg>` into a stand-alone SVG document: it gets the size it
+/// is drawn at, its computed paint, and copies of the symbols and gradients it
+/// refers to elsewhere in the page.
+const SVG_JS: &str = r###"function roverSvg(el) {
+  var clone = el.cloneNode(true), box = el.getBoundingClientRect();
+  var w = box.width || parseFloat(el.getAttribute("width")) || 0, h = box.height || parseFloat(el.getAttribute("height")) || 0;
+  if (!(w > 0 && h > 0)) return null;
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
+  if (!clone.getAttribute("viewBox")) {
+    var aw = parseFloat(el.getAttribute("width")), ah = parseFloat(el.getAttribute("height"));
+    clone.setAttribute("viewBox", "0 0 " + (aw > 0 ? aw : w) + " " + (ah > 0 ? ah : h));
+  }
+  clone.setAttribute("width", w); clone.setAttribute("height", h);
+  clone.style.color = getComputedStyle(el).color;
+  var paint = ["fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "opacity", "stroke-linecap", "stroke-linejoin", "fill-rule"];
+  var drawn = /^(path|circle|rect|ellipse|line|polyline|polygon|text|tspan|g|use)$/;
+  var from = el.querySelectorAll("*"), to = clone.querySelectorAll("*");
+  if (from.length <= 500) {
+    for (var i = 0; i < from.length; i++) {
+      var tag = from[i].tagName.toLowerCase();
+      if (!drawn.test(tag)) continue;
+      var cs = getComputedStyle(from[i]);
+      if (cs.display === "none") { to[i].setAttribute("display", "none"); continue; }
+      for (var k = 0; k < paint.length; k++) {
+        var v = cs.getPropertyValue(paint[k]);
+        if (!v) continue;
+        to[i].setAttribute(paint[k], v.replace(/url\(["']?[^#)]*#/, "url(#").replace(/["']\)/, ")"));
+      }
+    }
+  }
+  var defs = null, added = {};
+  function need(root) {
+    var found = [], text = new XMLSerializer().serializeToString(root), re = /(?:href="#|url\(#)([^"')]+)/g, m;
+    while ((m = re.exec(text)) !== null) found.push(m[1]);
+    return found;
+  }
+  for (var round = 0; round < 3; round++) {
+    var ids = need(clone), more = false;
+    for (var j = 0; j < ids.length; j++) {
+      var id = ids[j];
+      if (added[id]) continue;
+      added[id] = true;
+      var inside = false;
+      try { inside = !!clone.querySelector('[id="' + id.replace(/"/g, "") + '"]'); } catch (e) {}
+      if (inside) continue;
+      var ref = el.ownerDocument.getElementById(id);
+      if (!ref) continue;
+      if (!defs) { defs = el.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "defs"); clone.insertBefore(defs, clone.firstChild); }
+      defs.appendChild(ref.cloneNode(true));
+      more = true;
+    }
+    if (!more) break;
+  }
+  return new XMLSerializer().serializeToString(clone);
+}"###;
+
 /// Script that rasterizes one image element already marked by extraction.
 pub fn image_script(id: &str) -> String {
     let id = safe_id(id);
+    let svg = SVG_JS;
     format!(
         r#"(function() {{
   var el = document.querySelector('[data-rover-id="{id}"]');
@@ -291,9 +349,11 @@ pub fn image_script(id: &str) -> String {
     }}
   }}
   if (!el) return JSON.stringify({{ kind: "error", message: "missing" }});
-  if (el.tagName === "SVG") {{
-    var xml = new XMLSerializer().serializeToString(el);
-    if (xml.length > 200000) return JSON.stringify({{ kind: "error", message: "svg is too large" }});
+  if (el.tagName.toLowerCase() === "svg") {{
+    {svg}
+    var xml = roverSvg(el);
+    if (!xml) return JSON.stringify({{ kind: "error", message: "svg has no size" }});
+    if (xml.length > 400000) return JSON.stringify({{ kind: "error", message: "svg is too large" }});
     return JSON.stringify({{ kind: "svg", data: xml }});
   }}
   var bgUrl = el.getAttribute("data-rover-bg");
@@ -301,7 +361,8 @@ pub fn image_script(id: &str) -> String {
   var img = el.tagName === "IMG" ? el : null;
   if (!img) return JSON.stringify({{ kind: "error", message: "not an image" }});
   if (!img.complete || !img.naturalWidth) return JSON.stringify({{ kind: "pending" }});
-  var max = 640;
+  var shown = img.getBoundingClientRect();
+  var max = Math.min(1800, Math.max(640, Math.ceil(Math.max(shown.width, shown.height) * 2)));
   var scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
   var w = Math.max(1, Math.round(img.naturalWidth * scale));
   var h = Math.max(1, Math.round(img.naturalHeight * scale));

@@ -556,6 +556,19 @@ async fn render_sites() {
                 images.insert(src, Arc::new(image));
             }
         }
+        if let Some(limit) = std::env::var("ROVER_DUMP_Y")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            for item in scene.items.iter().filter(|item| item.rect().y < limit) {
+                eprintln!("  {item:?}");
+            }
+        }
+        if std::env::var("ROVER_DUMP_FONTS").is_ok() {
+            for rule in &scene.fonts {
+                eprintln!("  rule {rule:?}");
+            }
+        }
         let mut book = rover::render::fonts::FontBook::default();
         for _ in 0..2 {
             let plan = book.plan(&scene);
@@ -576,7 +589,23 @@ async fn render_sites() {
                     Ok(bytes) => rover::render::fonts::to_sfnt(&bytes),
                     Err(_) => None,
                 };
-                eprintln!("  font {font}: {}", data.as_ref().map_or(0, Vec::len));
+                if let (Ok(dir), Some(bytes)) = (std::env::var("ROVER_SAVE_FONTS"), data.as_ref()) {
+                    let name = font.rsplit('/').next().unwrap_or("font");
+                    let _ = std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{name}.ttf")),
+                        bytes,
+                    );
+                }
+                eprintln!(
+                    "  font {font}: {} cff2={} glyf={} fvar={}",
+                    data.as_ref().map_or(0, Vec::len),
+                    data.as_ref()
+                        .is_some_and(|d| rover::render::fonts::has_table(d, b"CFF2")),
+                    data.as_ref()
+                        .is_some_and(|d| rover::render::fonts::has_table(d, b"glyf")),
+                    data.as_ref()
+                        .is_some_and(|d| rover::render::fonts::has_table(d, b"fvar"))
+                );
                 book.insert_font(&font, data);
             }
         }
@@ -858,5 +887,63 @@ async fn web_font_rules_come_from_readable_and_foreign_sheets() {
     assert_eq!(
         more.fonts,
         vec![format!("http://localhost:{port}/f/foreign.woff2")]
+    );
+}
+
+/// An inline SVG that draws a symbol defined elsewhere on the page, with its
+/// color coming from a style sheet, still comes out with its pixels.
+#[tokio::test]
+async fn inline_svg_icons_keep_symbols_and_inherited_paint() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::scene::{Item, Scene};
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    let html = r##"<!DOCTYPE html><html><head><style>.icon{fill:rgb(200,0,0);width:20px;height:20px}</style></head><body style="margin:0">
+      <svg style="display:none"><symbol id="sq" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol></svg>
+      <svg class="icon"><use href="#sq"/></svg>
+    </body></html>"##;
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let url = format!("data:text/html,{}", urlencoding::encode(html));
+    let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 400, 300)
+        .await
+        .expect("scene");
+    let scene = Scene::parse(&text).expect("parse");
+    let (id, src) = scene
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Image { id, src, rect, .. } if src.starts_with("rover-svg:") && rect.w > 10.0 => {
+                Some((id.clone(), src.clone()))
+            }
+            _ => None,
+        })
+        .expect("the visible svg is reported");
+    let bytes = launched
+        .adapter
+        .read_image(&tab.target_id, &id, &src)
+        .await
+        .expect("svg bytes");
+    let _ = launched.adapter.disconnect().await;
+    let image = rover::media::decode(&bytes).expect("decodes").to_rgba8();
+    let center = image.get_pixel(image.width() / 2, image.height() / 2).0;
+    assert!(
+        center[0] > 180 && center[1] < 40 && center[3] > 200,
+        "the symbol is drawn in the page's fill color: {center:?}"
     );
 }

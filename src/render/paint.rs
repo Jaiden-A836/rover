@@ -1081,16 +1081,40 @@ fn escape(text: &str) -> String {
 }
 
 fn family_attr(family: &str) -> String {
-    let cleaned: String = family
-        .chars()
-        .filter(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '_' | '.'))
-        .collect();
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
-        "sans-serif".into()
-    } else {
-        cleaned.to_string()
+    let mut names: Vec<String> = Vec::new();
+    for raw in family.split(',') {
+        let name = raw.trim().trim_matches(|ch| ch == '"' || ch == '\'').trim();
+        let mapped = match name.to_ascii_lowercase().as_str() {
+            "" => continue,
+            // CSS keywords for the platform's own fonts, which the painter
+            // reaches through its generic sans-serif.
+            "system-ui" | "ui-sans-serif" | "-apple-system" | "blinkmacsystemfont"
+            | "ui-rounded" => "sans-serif".to_string(),
+            "ui-serif" => "serif".to_string(),
+            "ui-monospace" => "monospace".to_string(),
+            _ => name
+                .chars()
+                .filter(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.'))
+                .collect::<String>()
+                .trim()
+                .to_string(),
+        };
+        if !mapped.is_empty() && !names.contains(&mapped) {
+            names.push(mapped);
+        }
     }
+    // A list with no generic family ends in sans-serif, like a browser's own
+    // default for text, instead of the painter's own default.
+    let generic = |n: &String| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy"
+        )
+    };
+    if !names.iter().any(generic) {
+        names.push("sans-serif".into());
+    }
+    names.join(", ")
 }
 
 #[cfg(test)]

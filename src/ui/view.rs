@@ -18,6 +18,54 @@ use std::sync::Arc;
 
 /// Draw Rover into `frame` and record click targets.
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    draw_frame(frame, app);
+    if app.caps.color && !app.caps.truecolor {
+        reduce_to_256(frame.buffer_mut());
+    }
+}
+
+/// Map a 24-bit colour to the nearest xterm 256-colour index.
+pub(crate) fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
+    let level = |v: u8| -> u8 {
+        if v < 48 {
+            0
+        } else if v < 115 {
+            1
+        } else {
+            (v - 35) / 40
+        }
+    };
+    let step = |i: u8| -> i32 { if i == 0 { 0 } else { 55 + 40 * i32::from(i) } };
+    let (ri, gi, bi) = (level(r), level(g), level(b));
+    let cube = 16 + 36 * ri + 6 * gi + bi;
+    let dist = |c: (i32, i32, i32)| -> i32 {
+        (c.0 - i32::from(r)).pow(2) + (c.1 - i32::from(g)).pow(2) + (c.2 - i32::from(b)).pow(2)
+    };
+    let cube_d = dist((step(ri), step(gi), step(bi)));
+    let avg = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+    let gi2 = ((avg.saturating_sub(3)) / 10).min(23) as u8;
+    let gv = 8 + 10 * i32::from(gi2);
+    if dist((gv, gv, gv)) < cube_d {
+        232 + gi2
+    } else {
+        cube
+    }
+}
+
+/// Replace 24-bit colours so terminals without truecolor show the nearest palette entry.
+fn reduce_to_256(buf: &mut ratatui::buffer::Buffer) {
+    use ratatui::style::Color;
+    let fix = |c: Color| match c {
+        Color::Rgb(r, g, b) => Color::Indexed(rgb_to_256(r, g, b)),
+        other => other,
+    };
+    for cell in &mut buf.content {
+        cell.fg = fix(cell.fg);
+        cell.bg = fix(cell.bg);
+    }
+}
+
+fn draw_frame(frame: &mut Frame, app: &mut App) {
     let theme = Theme::resolve(app.settings.interface.theme, &app.caps);
     let area = frame.area();
     app.term_cols = area.width;
@@ -1423,6 +1471,16 @@ fn place(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rgb_maps_to_the_nearest_256_colour() {
+        use super::rgb_to_256;
+        assert_eq!(rgb_to_256(0, 0, 0), 16);
+        assert_eq!(rgb_to_256(255, 255, 255), 231);
+        assert_eq!(rgb_to_256(255, 0, 0), 196);
+        assert_eq!(rgb_to_256(0, 0, 255), 21);
+        assert!((232..=255).contains(&rgb_to_256(128, 128, 128)));
+    }
+
     use super::*;
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;

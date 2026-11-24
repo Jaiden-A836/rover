@@ -34,7 +34,11 @@ impl TerminalCaps {
             && !no_color
             && (io::stdout().is_terminal() || env::var_os("ROVER_FORCE_COLOR").is_some());
         let color_term = env::var("COLORTERM").unwrap_or_default();
+        // Apple's Terminal ignores 24-bit colour sequences and misreads them as
+        // other attributes, even when COLORTERM is inherited from elsewhere.
+        let apple = env::var("TERM_PROGRAM").is_ok_and(|v| v == "Apple_Terminal");
         let truecolor = color
+            && !apple
             && (color_term == "truecolor"
                 || color_term == "24bit"
                 || term.contains("truecolor")

@@ -1,5 +1,6 @@
 //! Terminal interface.
 
+mod dots;
 pub mod graphics;
 mod home;
 mod metrics;

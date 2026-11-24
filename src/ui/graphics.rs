@@ -137,17 +137,16 @@ fn forced_picker(protocol: ProtocolType) -> Picker {
     picker
 }
 
-/// Drawing size of one cell on the half-block path: one pixel across and two
-/// down at the terminal, painted at twice that so the downscale smooths text.
-/// The page is laid out at half of it, so a cell spans three layout pixels
-/// across and six down and ordinary text is tall enough to read.
-pub const HALFBLOCK_CELL: (u16, u16) = (6, 12);
+/// Drawing size of one cell on the half-block path. The page is painted at
+/// twice the two-by-four samples a cell shows, then reduced, so text is smooth.
+pub const HALFBLOCK_CELL: (u16, u16) = (8, 16);
 
 /// The graphics path chosen for this process.
 pub struct Graphics {
     picker: Option<Picker>,
     label: &'static str,
     protocols: HashMap<String, StatefulProtocol>,
+    grids: HashMap<String, super::dots::Grid>,
 }
 
 impl Graphics {
@@ -157,6 +156,7 @@ impl Graphics {
             picker: None,
             label: "text",
             protocols: HashMap::new(),
+            grids: HashMap::new(),
         }
     }
 
@@ -167,6 +167,7 @@ impl Graphics {
             picker: Some(Picker::halfblocks()),
             label: "half blocks",
             protocols: HashMap::new(),
+            grids: HashMap::new(),
         }
     }
 
@@ -231,7 +232,7 @@ impl Graphics {
 
     /// Whether a drawing for `key` is already prepared.
     pub fn has(&self, key: &str) -> bool {
-        self.protocols.contains_key(key)
+        self.protocols.contains_key(key) || self.grids.contains_key(key)
     }
 
     /// Draw `image` into `area`, scaled to the cells without stretching.
@@ -248,6 +249,19 @@ impl Graphics {
         let Some(picker) = &self.picker else {
             return false;
         };
+        if self.is_halfblocks() {
+            if !self.grids.get(key).is_some_and(|grid| grid.fits(area)) {
+                if self.grids.len() > 8 {
+                    self.grids.clear();
+                }
+                let grid = super::dots::Grid::build(image, area.width, area.height);
+                self.grids.insert(key.to_string(), grid);
+            }
+            if let Some(grid) = self.grids.get(key) {
+                grid.draw(frame.buffer_mut(), area);
+            }
+            return true;
+        }
         if !self.protocols.contains_key(key) {
             let protocol = picker.new_resize_protocol(image.clone());
             self.protocols.insert(key.to_string(), protocol);
@@ -286,6 +300,7 @@ impl Graphics {
             picker: Some(picker),
             label,
             protocols: HashMap::new(),
+            grids: HashMap::new(),
         }
     }
 }

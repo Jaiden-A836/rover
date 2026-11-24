@@ -1,0 +1,175 @@
+//! Page drawing for terminals with colour but no graphics protocol.
+//!
+//! Each cell carries a 2x4 grid of samples. Cells with real detail (text,
+//! edges) become Braille dots in two colours, which keeps small letters
+//! distinct. Smooth cells (photos, gradients, flat fills) use an upper half
+//! block so colour stays continuous.
+
+use image::imageops::FilterType;
+use image::{DynamicImage, Rgb, RgbImage};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+
+/// Samples across and down in one cell.
+pub const SAMPLES: (u32, u32) = (2, 4);
+
+/// Luminance spread below which a cell is drawn as a half block.
+const FLAT: i32 = 20;
+
+/// One prepared cell.
+#[derive(Clone, Copy)]
+struct Glyph {
+    symbol: char,
+    fg: [u8; 3],
+    bg: [u8; 3],
+}
+
+/// A page window already reduced to cells.
+pub struct Grid {
+    width: u16,
+    height: u16,
+    cells: Vec<Glyph>,
+}
+
+impl Grid {
+    /// Reduce `image` to a grid of `width` x `height` cells.
+    pub fn build(image: &DynamicImage, width: u16, height: u16) -> Self {
+        let pixels = image
+            .resize_exact(
+                u32::from(width) * SAMPLES.0,
+                u32::from(height) * SAMPLES.1,
+                FilterType::Lanczos3,
+            )
+            .to_rgb8();
+        let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
+        for row in 0..u32::from(height) {
+            for col in 0..u32::from(width) {
+                cells.push(glyph(&pixels, col * SAMPLES.0, row * SAMPLES.1));
+            }
+        }
+        Self {
+            width,
+            height,
+            cells,
+        }
+    }
+
+    /// Whether the grid was built for an area of this size.
+    pub fn fits(&self, area: Rect) -> bool {
+        self.width == area.width && self.height == area.height
+    }
+
+    /// Write the cells into `buffer` at `area`.
+    pub fn draw(&self, buffer: &mut Buffer, area: Rect) {
+        for row in 0..self.height.min(area.height) {
+            for col in 0..self.width.min(area.width) {
+                let glyph =
+                    self.cells[usize::from(row) * usize::from(self.width) + usize::from(col)];
+                let mut utf8 = [0u8; 4];
+                let cell = &mut buffer[(area.x + col, area.y + row)];
+                cell.set_symbol(glyph.symbol.encode_utf8(&mut utf8));
+                cell.set_fg(rgb(glyph.fg));
+                cell.set_bg(rgb(glyph.bg));
+            }
+        }
+    }
+}
+
+fn rgb(c: [u8; 3]) -> Color {
+    Color::Rgb(c[0], c[1], c[2])
+}
+
+fn luma(p: &Rgb<u8>) -> i32 {
+    (299 * i32::from(p[0]) + 587 * i32::from(p[1]) + 114 * i32::from(p[2])) / 1000
+}
+
+fn average(pixels: &[&Rgb<u8>]) -> [u8; 3] {
+    let n = pixels.len().max(1) as u32;
+    let mut sum = [0u32; 3];
+    for p in pixels {
+        for (s, v) in sum.iter_mut().zip(p.0) {
+            *s += u32::from(v);
+        }
+    }
+    [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+}
+
+/// Braille dot bit for the sample at (`col`, `row`) of a cell.
+const DOT: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+fn glyph(pixels: &RgbImage, x: u32, y: u32) -> Glyph {
+    let mut cell: Vec<(&Rgb<u8>, usize, usize)> = Vec::with_capacity(8);
+    for row in 0..4usize {
+        for col in 0..2usize {
+            cell.push((pixels.get_pixel(x + col as u32, y + row as u32), row, col));
+        }
+    }
+    let lumas: Vec<i32> = cell.iter().map(|(p, _, _)| luma(p)).collect();
+    let (low, high) = (
+        lumas.iter().copied().min().unwrap_or(0),
+        lumas.iter().copied().max().unwrap_or(0),
+    );
+    if high - low < FLAT {
+        let top: Vec<&Rgb<u8>> = cell.iter().filter(|c| c.1 < 2).map(|c| c.0).collect();
+        let bottom: Vec<&Rgb<u8>> = cell.iter().filter(|c| c.1 >= 2).map(|c| c.0).collect();
+        return Glyph {
+            symbol: '\u{2580}',
+            fg: average(&top),
+            bg: average(&bottom),
+        };
+    }
+    let threshold = (low + high) / 2;
+    let dark = lumas.iter().filter(|l| **l <= threshold).count();
+    // The smaller side is the "ink"; equal sides take the darker one.
+    let ink_is_dark = dark <= cell.len() - dark;
+    let mut mask = 0u32;
+    let (mut ink, mut paper) = (Vec::new(), Vec::new());
+    for ((p, row, col), l) in cell.iter().zip(&lumas) {
+        if (*l <= threshold) == ink_is_dark {
+            mask |= DOT[*row][*col];
+            ink.push(*p);
+        } else {
+            paper.push(*p);
+        }
+    }
+    Glyph {
+        symbol: char::from_u32(0x2800 + mask).unwrap_or(' '),
+        fg: average(&ink),
+        bg: average(&paper),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn flat_colour_is_a_solid_cell() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            Rgba([200, 30, 30, 255]),
+        ));
+        let grid = Grid::build(&image, 4, 2);
+        assert!(
+            grid.cells
+                .iter()
+                .all(|g| g.symbol == '\u{2580}' && g.fg == [200, 30, 30] && g.bg == [200, 30, 30])
+        );
+    }
+
+    #[test]
+    fn a_thin_dark_line_becomes_dots_on_a_light_cell() {
+        let mut image = image::RgbaImage::from_pixel(2, 4, Rgba([250, 250, 250, 255]));
+        image.put_pixel(0, 1, Rgba([0, 0, 0, 255]));
+        image.put_pixel(1, 1, Rgba([0, 0, 0, 255]));
+        let grid = Grid::build(&DynamicImage::ImageRgba8(image), 1, 1);
+        let g = grid.cells[0];
+        // Dots 2 and 5: the second sample row.
+        assert_eq!(g.symbol, char::from_u32(0x2800 + 0x02 + 0x10).unwrap());
+        assert!(g.fg[0] < 40 && g.bg[0] > 230);
+    }
+}

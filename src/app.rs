@@ -2293,11 +2293,11 @@ impl App {
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
         if self.graphics.is_halfblocks() {
-            // Three layout pixels per column, six per row: a narrow page whose
-            // text survives the drop to one pixel per column.
+            // Three layout pixels per column, six per row: a page wide enough to lay out
+            // and drawn at 1.5 layout pixels per sample, so body text spans ten samples.
             return (
-                (u32::from(self.term_cols) * 3).clamp(560, 1920),
-                (u32::from(self.term_rows) * 6).clamp(300, 1200),
+                (u32::from(self.term_cols) * 3).clamp(560, 2560),
+                (u32::from(self.term_rows) * 6).clamp(400, 1600),
             );
         }
         let cell = self.graphics.cell_size().unwrap_or((8, 16));

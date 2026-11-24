@@ -2293,11 +2293,11 @@ impl App {
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
         if self.graphics.is_halfblocks() {
-            // One cell is 5x10 layout pixels: pictures get more cells, and
+            // One cell is 3x6 layout pixels: pictures get more cells, and
             // text is drawn as terminal characters, one letter per cell.
             return (
-                (u32::from(self.term_cols) * 4).clamp(800, 3200),
-                (u32::from(self.term_rows) * 8).clamp(600, 2000),
+                (u32::from(self.term_cols) * 3).clamp(800, 3200),
+                (u32::from(self.term_rows) * 6).clamp(600, 2000),
             );
         }
         let cell = self.graphics.cell_size().unwrap_or((8, 16));

@@ -61,6 +61,11 @@ fn reduce_to_256(buf: &mut ratatui::buffer::Buffer) {
         other => other,
     };
     for cell in &mut buf.content {
+        // A Kitty image placeholder names its image by this exact colour.
+        if cell.symbol().contains('\u{10EEEE}') {
+            cell.bg = fix(cell.bg);
+            continue;
+        }
         cell.fg = fix(cell.fg);
         cell.bg = fix(cell.bg);
     }
@@ -747,8 +752,18 @@ fn draw_page(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     app.content_height = area.height;
     paint_wallpaper(frame, app, area);
     let selected = app.tabs.current().map(|tab| tab.selected).unwrap_or(0);
-    let scroll = app.tabs.current().map(|tab| tab.scroll).unwrap_or(0) as usize;
     let lines = app.page_lines();
+    // Jumping to the bottom asks for more than exists; stop at the last page.
+    let last = lines.len().saturating_sub(area.height as usize);
+    let scroll = app
+        .tabs
+        .current()
+        .map(|tab| tab.scroll as usize)
+        .unwrap_or(0)
+        .min(last);
+    if let Some(tab) = app.tabs.current_mut() {
+        tab.scroll = scroll as u16;
+    }
     let targets = interactive(&lines);
     let selected_line = targets.get(selected).map(|target| target.line);
     app.hits.content = Some(area);
@@ -1615,6 +1630,19 @@ fn place(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colour_reduction_keeps_the_kitty_image_id() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Color;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buf[(0, 0)].set_symbol("\u{10EEEE}").set_fg(Color::Rgb(95, 15, 230));
+        buf[(1, 0)].set_symbol("a").set_fg(Color::Rgb(95, 15, 230));
+        super::reduce_to_256(&mut buf);
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(95, 15, 230));
+        assert!(matches!(buf[(1, 0)].fg, Color::Indexed(_)));
+    }
+
     #[test]
     fn rgb_maps_to_the_nearest_256_colour() {
         use super::rgb_to_256;

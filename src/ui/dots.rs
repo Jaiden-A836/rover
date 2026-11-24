@@ -46,6 +46,9 @@ fn snap(c: [i32; 3]) -> [u8; 3] {
 /// backgrounds into coloured speckle.
 const DIFFUSION: f32 = 0.45;
 
+/// How far a colour may sit from its palette entry and still be drawn flat.
+const FLAT_TOLERANCE: i32 = 14;
+
 /// One prepared cell.
 #[derive(Clone, Copy, Debug)]
 struct Glyph {
@@ -117,6 +120,17 @@ impl Grid {
                     };
                     let mut err = [0f32; 3];
                     for (colour, share) in [(&mut g.fg, weight), (&mut g.bg, 1.0 - weight)] {
+                        // A colour already close to a palette entry stays flat;
+                        // dithering it only draws a dotted pattern on page
+                        // backgrounds and borders.
+                        let plain = snap([0, 1, 2].map(|c| i32::from(colour[c])));
+                        if [0, 1, 2]
+                            .iter()
+                            .all(|&c| (i32::from(colour[c]) - i32::from(plain[c])).abs() <= FLAT_TOLERANCE)
+                        {
+                            *colour = plain;
+                            continue;
+                        }
                         let want: [f32; 3] = [0, 1, 2].map(|c| f32::from(colour[c]) + bias[c]);
                         let got = snap(want.map(|v| v.round() as i32));
                         for c in 0..3 {

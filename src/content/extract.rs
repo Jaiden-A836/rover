@@ -11,7 +11,7 @@ use crate::security::{MAX_TEXT_LEN, MAX_URL_LEN, sanitize_terminal_text};
 pub fn extraction_script() -> &'static str {
     r#"(function() {
   try {
-    var MAX_BLOCKS = 300;
+    var MAX_BLOCKS = 1200;
     var MAX_TEXT = 500;
     var skip = { SCRIPT:1, STYLE:1, NOSCRIPT:1, CANVAS:1, TEMPLATE:1, HEAD:1 };
     var blocks = [];
@@ -19,6 +19,11 @@ pub fn extraction_script() -> &'static str {
       var text = String(value || "").replace(/\s+/g, " ").trim();
       if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT);
       return text;
+    }
+    // innerText is empty for content inside collapsed menus, so fall back
+    // to the raw text.
+    function textOf(el) {
+      return clip(el.innerText) || clip(el.textContent);
     }
     function ensureId(el) {
       var id = el.getAttribute("data-rover-id");
@@ -34,7 +39,7 @@ pub fn extraction_script() -> &'static str {
     function linkOf(anchor) {
       var href = anchor.href || "";
       if (!href) return;
-      push({ type: "link", text: clip(anchor.innerText) || href, href: href, id: ensureId(anchor) });
+      push({ type: "link", text: textOf(anchor) || href, href: href, id: ensureId(anchor) });
     }
     function pushImage(el, caption) {
       if (!el || el.tagName !== "IMG") return;
@@ -98,7 +103,7 @@ pub fn extraction_script() -> &'static str {
         var items = [];
         var children = el.children || [];
         for (var i = 0; i < children.length && items.length < 40; i++) {
-          if (children[i].tagName === "LI") items.push(clip(children[i].innerText));
+          if (children[i].tagName === "LI") items.push(textOf(children[i]));
         }
         push({ type: "list", ordered: tag === "OL", items: items });
         el.querySelectorAll("a[href]").forEach(linkOf);

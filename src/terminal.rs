@@ -122,7 +122,12 @@ impl TerminalCaps {
         let color_term = env::var("COLORTERM").unwrap_or_default();
         // Apple's Terminal ignores 24-bit colour sequences and misreads them as
         // other attributes, even when COLORTERM is inherited from elsewhere.
-        let apple = env::var("TERM_PROGRAM").is_ok_and(|v| v == "Apple_Terminal");
+        // The variable can be inherited by a different terminal started from
+        // Terminal, so another terminal's own marker wins.
+        let other = ["KITTY_WINDOW_ID", "WEZTERM_PANE", "ITERM_SESSION_ID", "GHOSTTY_RESOURCES_DIR"]
+            .iter()
+            .any(|name| env::var_os(name).is_some());
+        let apple = !other && env::var("TERM_PROGRAM").is_ok_and(|v| v == "Apple_Terminal");
         let truecolor = color
             && !apple
             && (color_term == "truecolor"

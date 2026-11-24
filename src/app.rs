@@ -2975,7 +2975,9 @@ fn setup_terminal(
         let _ = disable_raw_mode();
         return Err(err);
     }
-    let _ = execute!(stdout, EnableMouseCapture);
+    if crate::terminal::TerminalCaps::detect().mouse {
+        let _ = execute!(stdout, EnableMouseCapture);
+    }
     let (out, state) = crate::terminal::AsyncOut::start(idle);
     Ok((Terminal::new(CrosstermBackend::new(out))?, state))
 }

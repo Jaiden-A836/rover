@@ -30,7 +30,7 @@ pub fn check_card() -> std::io::Result<&'static str> {
     let mut card = image::RgbaImage::new(480, 240);
     for (x, y, pixel) in card.enumerate_pixels_mut() {
         let edge = x < 4 || y < 4 || x >= 476 || y >= 236;
-        let shade = 140 + (x % 120) as u8;
+        let shade = 120 + (x % 120) as u8;
         *pixel = image::Rgba(if edge {
             [255, 255, 255, 255]
         } else {
@@ -238,11 +238,20 @@ impl Graphics {
         // A protocol the terminal answered for wins. Otherwise colour cells
         // carry the page as half blocks, which the colour reduction keeps
         // readable on terminals without 24-bit colour.
+        let announced = announced_protocol();
         match Picker::from_query_stdio() {
+            // iTerm2 and WezTerm answer the Kitty query but cannot draw
+            // Kitty's placeholder images, so the terminal's own protocol wins.
+            Ok(picker)
+                if announced == Some(ProtocolType::Iterm2)
+                    && matches!(picker.protocol_type(), ProtocolType::Kitty) =>
+            {
+                Self::from_picker(forced_picker(ProtocolType::Iterm2))
+            }
             Ok(picker) if !matches!(picker.protocol_type(), ProtocolType::Halfblocks) => {
                 Self::from_picker(picker)
             }
-            _ => match announced_protocol() {
+            _ => match announced {
                 Some(protocol) => Self::from_picker(forced_picker(protocol)),
                 None => Self::from_picker(forced_picker(ProtocolType::Halfblocks)),
             },
@@ -273,13 +282,12 @@ impl Graphics {
     /// Whether the page is drawn once per painted band and scrolled by
     /// choosing which rows of it show, instead of sending every view again.
     ///
-    /// Only Kitty, and only when `ROVER_KITTY_REUSE` is set: this path has
-    /// been checked against the escape sequences it writes but not yet in a
-    /// real Kitty terminal.
+    /// Only Kitty. Checked in Kitty 0.51 on real pages; `ROVER_KITTY_REUSE=0`
+    /// turns it off.
     pub fn reuses_bands(&self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var_os("ROVER_KITTY_REUSE").is_some_and(|v| v != "0"));
-        on && self
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var_os("ROVER_KITTY_REUSE").is_some_and(|v| v == "0"));
+        !off && self
             .picker
             .as_ref()
             .is_some_and(|picker| matches!(picker.protocol_type(), ProtocolType::Kitty))

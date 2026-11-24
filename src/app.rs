@@ -235,6 +235,8 @@ pub struct App {
     scene_churn: u32,
     /// Page zoom as an index into `ZOOM_STEPS`.
     zoom: usize,
+    /// Source of the picture shown full size over the page, if any.
+    pub lightbox: Option<String>,
     scene_tried: std::collections::HashSet<String>,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
@@ -356,6 +358,7 @@ impl App {
             scene_at: Instant::now(),
             scene_churn: 0,
             zoom: DEFAULT_ZOOM,
+            lightbox: None,
             scene_tried: std::collections::HashSet::new(),
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
@@ -1074,6 +1077,9 @@ impl App {
     }
 
     fn cancel(&mut self) {
+        if self.lightbox.take().is_some() {
+            return;
+        }
         if matches!(
             self.mode,
             Mode::Prompt(_) | Mode::Help | Mode::Settings | Mode::Browsers | Mode::Files
@@ -2265,6 +2271,9 @@ impl App {
     }
 
     fn page_click(&mut self, col: u16, row: u16, new_tab: bool) {
+        if self.lightbox.take().is_some() {
+            return;
+        }
         let Some(geom) = self.page_geom else {
             return;
         };
@@ -2283,6 +2292,20 @@ impl App {
                 * geom.vh;
         let slack = (geom.vh / f32::from(geom.area.height.max(1))) * 0.6;
         let Some(index) = scene.hit_near(fx, fy, slack) else {
+            let picture = scene.items.iter().rev().find_map(|item| match item {
+                crate::render::scene::Item::Image { rect, src, .. }
+                    if rect.contains(fx, fy) && !src.is_empty() =>
+                {
+                    Some(src.clone())
+                }
+                _ => None,
+            });
+            if let Some(src) = picture {
+                if matches!(self.images.get(&src), Some(media::ImageSlot::Ready(_))) {
+                    self.lightbox = Some(src);
+                    self.status = "Picture view. Esc closes.".into();
+                }
+            }
             return;
         };
         tab.selected = index;

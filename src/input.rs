@@ -164,6 +164,10 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
         ("ctrl+r  f5", "Reload"),
         ("f2", "Switch between the drawn page and page text"),
         ("+ / - / 0", "Zoom the page in / out / back to 100%"),
+        (
+            "click a picture",
+            "View it full size; esc or a click closes it",
+        ),
         ("ctrl+t / ctrl+w", "New tab / close tab"),
         ("ctrl+tab / ctrl+shift+tab", "Next / previous tab"),
         ("alt+1 to alt+8", "Switch tab"),

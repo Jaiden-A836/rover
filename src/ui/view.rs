@@ -730,6 +730,9 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
 
 fn draw_page(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     app.page_geom = None;
+    if draw_lightbox(frame, app, area, theme) {
+        return;
+    }
     if draw_rendered(frame, app, area, theme) {
         return;
     }
@@ -878,6 +881,53 @@ fn paint_wallpaper(frame: &mut Frame, app: &mut App, area: Rect) {
             },
         );
     }
+}
+
+/// Show the clicked picture as large as the page area allows, keeping its shape.
+fn draw_lightbox(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> bool {
+    let Some(src) = app.lightbox.clone() else {
+        return false;
+    };
+    let image = match app.images.get(&src) {
+        Some(crate::media::ImageSlot::Ready(image)) => Arc::clone(image),
+        _ => {
+            app.lightbox = None;
+            return false;
+        }
+    };
+    let Some((cell_w, cell_h)) = app.graphics.cell_size() else {
+        app.lightbox = None;
+        return false;
+    };
+    let aspect = image.width().max(1) as f32 / image.height().max(1) as f32;
+    let (cw, ch) = (f32::from(cell_w), f32::from(cell_h));
+    let mut cols = f32::from(area.width);
+    let mut rows = cols * cw / (aspect * ch);
+    if rows > f32::from(area.height) {
+        rows = f32::from(area.height);
+        cols = rows * aspect * ch / cw;
+    }
+    let (cols, rows) = ((cols.floor() as u16).max(2), (rows.floor() as u16).max(2));
+    let fitted = Rect {
+        x: area.x + area.width.saturating_sub(cols) / 2,
+        y: area.y + area.height.saturating_sub(rows) / 2,
+        width: cols.min(area.width),
+        height: rows.min(area.height),
+    };
+    fill(frame, area, theme.bg);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut hasher);
+        format!(
+            "lb:{:x}:{}x{}",
+            hasher.finish(),
+            fitted.width,
+            fitted.height
+        )
+    };
+    app.graphics.paint(frame, fitted, &key, &image);
+    true
 }
 
 /// Draw the page with Rover's renderer. Returns false when the text view should be used.

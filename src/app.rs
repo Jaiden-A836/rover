@@ -2338,11 +2338,20 @@ impl App {
                 _ => None,
             });
             if let Some(src) = picture {
-                if matches!(self.images.get(&src), Some(media::ImageSlot::Ready(_))) {
+                // A picture may be a control the page handles itself, such as
+                // a challenge tile. Click through to the page; the full-size
+                // view is for pictures with nothing to click, so only
+                // ctrl-click opens it.
+                if new_tab && matches!(self.images.get(&src), Some(media::ImageSlot::Ready(_))) {
                     self.lightbox = Some(src);
                     self.status = "Picture view. Esc closes.".into();
+                    return;
                 }
             }
+            self.interact(Interaction::ClickAt {
+                x: fx.round() as i32,
+                y: fy.round() as i32,
+            });
             return;
         };
         tab.selected = index;

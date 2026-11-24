@@ -303,6 +303,7 @@ impl BrowserAdapter for FirefoxAdapter {
             Interaction::Activate { element_id } => activation_script(element_id)?,
             Interaction::SetValue { element_id, value } => set_value_script(element_id, value)?,
             Interaction::Submit { element_id } => submit_script(element_id)?,
+            Interaction::ClickAt { x, y } => crate::interaction::click_at_script(*x, *y),
         };
         let _ = bidi::evaluate(self.client()?, target, &script).await?;
         self.read_state(target).await

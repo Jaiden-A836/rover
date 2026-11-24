@@ -514,6 +514,7 @@ fn interaction_script(action: &Interaction) -> Result<String, RoverError> {
         Interaction::Activate { element_id } => activation_script(element_id),
         Interaction::SetValue { element_id, value } => set_value_script(element_id, value),
         Interaction::Submit { element_id } => submit_script(element_id),
+        Interaction::ClickAt { x, y } => Ok(crate::interaction::click_at_script(*x, *y)),
     }
 }
 

@@ -32,6 +32,16 @@ pub enum Interaction {
     SetValue { element_id: String, value: String },
     /// Submit the form that owns an element.
     Submit { element_id: String },
+    /// Click whatever is at a point of the page, in page pixels. Used for
+    /// controls the extraction did not mark, such as picture tiles.
+    ClickAt { x: i32, y: i32 },
+}
+
+/// Build the script that clicks the element at a page point.
+pub fn click_at_script(x: i32, y: i32) -> String {
+    format!(
+        r#"(function() {{ try {{ var el = document.elementFromPoint({x}, {y} - window.scrollY); if (!el) return JSON.stringify({{ok:false, error:"nothing there"}}); var o = {{bubbles:true, cancelable:true, clientX:{x}, clientY:{y} - window.scrollY, view:window}}; el.dispatchEvent(new MouseEvent("mousedown", o)); el.dispatchEvent(new MouseEvent("mouseup", o)); el.click(); return JSON.stringify({{ok:true}}); }} catch (e) {{ return JSON.stringify({{ok:false, error:String(e)}}); }} }})()"#
+    )
 }
 
 /// Build the script that clicks an element Rover previously marked.

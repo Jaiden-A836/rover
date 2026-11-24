@@ -58,7 +58,12 @@ pub fn check_card() -> std::io::Result<&'static str> {
             if !graphics.paint(frame, rest, "card", &card) {
                 frame.render_widget(
                     Paragraph::new(Line::from(
-                        "This terminal answered no graphics protocol, so Rover uses its text view.",
+                        format!(
+                            "This terminal answered no graphics protocol, so Rover uses its text view. Terminal: {} {}{}. Try `rover --graphics sixel|kitty|iterm2|halfblocks` if it supports one.",
+                            std::env::var("TERM_PROGRAM").unwrap_or_else(|_| "unknown".into()),
+                            std::env::var("TERM").unwrap_or_default(),
+                            if std::env::var_os("TMUX").is_some() { ", inside tmux (graphics need passthrough)" } else { "" },
+                        ),
                     )),
                     rest,
                 );
@@ -79,6 +84,57 @@ pub fn check_card() -> std::io::Result<&'static str> {
     };
     ratatui::restore();
     result
+}
+
+/// Which graphics path the person asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Preference {
+    /// Ask the terminal and use what it answers for.
+    #[default]
+    Auto,
+    Kitty,
+    Iterm2,
+    Sixel,
+    /// Unicode half blocks: two pixels per cell, works in any true-color terminal.
+    Halfblocks,
+    /// Never draw pixels.
+    Text,
+}
+
+impl std::str::FromStr for Preference {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "kitty" => Ok(Self::Kitty),
+            "iterm2" | "iterm" => Ok(Self::Iterm2),
+            "sixel" => Ok(Self::Sixel),
+            "halfblocks" | "half-blocks" | "blocks" => Ok(Self::Halfblocks),
+            "text" | "off" | "none" => Ok(Self::Text),
+            other => Err(format!(
+                "unknown graphics mode `{other}`; use auto, kitty, iterm2, sixel, halfblocks, or text"
+            )),
+        }
+    }
+}
+
+static PREFERENCE: std::sync::OnceLock<Preference> = std::sync::OnceLock::new();
+
+/// Set the graphics path for this process. Only the first call counts.
+pub fn set_preference(preference: Preference) {
+    let _ = PREFERENCE.set(preference);
+}
+
+fn preference() -> Preference {
+    PREFERENCE.get().copied().unwrap_or_default()
+}
+
+/// A picker for a protocol the terminal did not announce. The size query
+/// falls back to the window's pixel size when the terminal stays silent.
+fn forced_picker(protocol: ProtocolType) -> Picker {
+    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    picker.set_protocol_type(protocol);
+    picker
 }
 
 /// The graphics path chosen for this process.
@@ -112,7 +168,20 @@ impl Graphics {
     ///
     /// Call this after the alternate screen is active and before event polling.
     pub fn detect(color: bool) -> Self {
-        if !color || !std::io::stdout().is_terminal() {
+        if !std::io::stdout().is_terminal() {
+            return Self::text();
+        }
+        match preference() {
+            Preference::Text => return Self::text(),
+            Preference::Kitty => return Self::from_picker(forced_picker(ProtocolType::Kitty)),
+            Preference::Iterm2 => return Self::from_picker(forced_picker(ProtocolType::Iterm2)),
+            Preference::Sixel => return Self::from_picker(forced_picker(ProtocolType::Sixel)),
+            Preference::Halfblocks => {
+                return Self::from_picker(forced_picker(ProtocolType::Halfblocks));
+            }
+            Preference::Auto => {}
+        }
+        if !color {
             return Self::text();
         }
         // Half-blocks and a false protocol match turn the terminal into colored
@@ -202,6 +271,17 @@ impl Graphics {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn graphics_preference_names_parse() {
+        assert_eq!("sixel".parse(), Ok(Preference::Sixel));
+        assert_eq!("Kitty".parse(), Ok(Preference::Kitty));
+        assert_eq!("iterm2".parse(), Ok(Preference::Iterm2));
+        assert_eq!("halfblocks".parse(), Ok(Preference::Halfblocks));
+        assert_eq!("off".parse(), Ok(Preference::Text));
+        assert_eq!("auto".parse(), Ok(Preference::Auto));
+        assert!("png".parse::<Preference>().is_err());
+    }
+
     use super::*;
     use image::{ImageBuffer, Rgba};
     use ratatui::Terminal;

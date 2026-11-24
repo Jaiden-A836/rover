@@ -25,6 +25,9 @@ struct Cli {
     /// Launch the selected browser, open a test page, and exit.
     #[arg(long)]
     check_browser: bool,
+    /// Graphics path: auto, kitty, iterm2, sixel, halfblocks, or text (also ROVER_GRAPHICS).
+    #[arg(long)]
+    graphics: Option<rover::ui::graphics::Preference>,
     /// Draw a test card with the terminal graphics Rover detects, then exit.
     #[arg(long)]
     check_graphics: bool,
@@ -32,6 +35,12 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let graphics = cli.graphics.or_else(|| {
+        std::env::var("ROVER_GRAPHICS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    });
+    rover::ui::graphics::set_preference(graphics.unwrap_or_default());
     if cli.check_graphics {
         return match rover::ui::graphics::check_card() {
             Ok(label) => {

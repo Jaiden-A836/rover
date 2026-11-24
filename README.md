@@ -224,6 +224,8 @@ What is tested without a graphics terminal: the layout reader runs against a rea
 
 To check a terminal yourself:
 
+If your terminal supports a graphics protocol but does not answer Rover's queries (common inside tmux), force one with `rover --graphics kitty|iterm2|sixel` or `ROVER_GRAPHICS`. `--graphics halfblocks` draws the page with Unicode half blocks in any true-color terminal; it works anywhere but has only two pixels per cell, so small text is not readable. Terminals with no graphics (for example Apple's Terminal.app) use the text view by default.
+
 1. Run `rover --check-graphics` in the terminal. It prints the protocol it detected, the cell size in pixels, and the size in cells (the page is laid out at the terminal's pixel width divided by its density, which Rover takes from the cell height: 16 pixels is one-to-one) and draws a test card: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border. Resize the window and the card should rescale. `graphics: text` means the terminal answered no protocol.
 2. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later.
 3. Open `https://en.wikipedia.org/wiki/Terminal_emulator`. Check the text, the logo and the thumbnails.

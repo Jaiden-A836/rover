@@ -28,17 +28,16 @@ use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
 use crate::ui::{self, HitMap, HomePage, home_lines};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEvent, MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use futures_util::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
-use std::io::{self, Stdout};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -238,6 +237,7 @@ pub struct App {
     /// Source of the picture shown full size over the page, if any.
     pub lightbox: Option<String>,
     scene_tried: std::collections::HashSet<String>,
+    paint_cache: crate::cache::PaintCache,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
     picker_index: usize,
@@ -360,6 +360,7 @@ impl App {
             zoom: DEFAULT_ZOOM,
             lightbox: None,
             scene_tried: std::collections::HashSet::new(),
+            paint_cache: crate::cache::PaintCache::new(6, 96 << 20),
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
             picker_index: 0,
@@ -534,12 +535,26 @@ impl App {
 
     /// Run the interface until the user quits.
     pub async fn run_tui(mut self) -> Result<(), RoverError> {
-        let mut terminal = setup_terminal()?;
+        let (idle_tx, mut idle_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (mut terminal, out_state) = setup_terminal(idle_tx)?;
         let _guard = TerminalGuard;
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
-        let mut events = EventStream::new();
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<io::Result<Event>>();
+        std::thread::spawn(move || {
+            loop {
+                let read = crossterm::event::read();
+                let failed = read.is_err();
+                if event_tx.send(read).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let mut needs_draw = true;
         while !self.quit {
-            terminal.draw(|frame| ui::draw(frame, &mut self))?;
+            if needs_draw && !out_state.busy() {
+                terminal.draw(|frame| ui::draw(frame, &mut self))?;
+                needs_draw = false;
+            }
             self.after_draw();
             self.set_window_title();
             let loading = self.is_loading();
@@ -553,19 +568,21 @@ impl App {
                 let engine = &mut self.engine;
                 let raster = &mut self.raster_rx;
                 tokio::select! {
-                    event = events.next() => Wake::Terminal(event),
+                    event = events.recv() => Wake::Terminal(event),
                     engine = recv_engine(engine) => Wake::Engine(engine),
                     done = raster.recv() => Wake::Raster(done),
+                    _ = idle_rx.recv() => Wake::Idle,
                     _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
             };
+            needs_draw |= !matches!(wake, Wake::Idle);
             match wake {
                 Wake::Terminal(Some(Ok(event))) => {
                     self.on_terminal(event);
                     // Apply input that queued up while the last frame drew, so
                     // a burst of wheel events costs one frame, not one each.
                     while !self.quit {
-                        let Some(Some(Ok(next))) = events.next().now_or_never() else {
+                        let Ok(Ok(next)) = events.try_recv() else {
                             break;
                         };
                         self.on_terminal(next);
@@ -576,6 +593,9 @@ impl App {
                 Wake::Engine(None) => {}
                 Wake::Raster(Some(done)) => self.install_raster(done),
                 Wake::Raster(None) => {}
+                Wake::Idle => {
+                    while idle_rx.try_recv().is_ok() {}
+                }
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
                     if loading {
@@ -1806,6 +1826,7 @@ impl App {
             scene: None,
             view_y: 0.0,
             band: None,
+            grid: None,
         };
         self.tabs.open_browser_tab(tab);
     }
@@ -1832,21 +1853,37 @@ impl App {
         };
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
             let url_changed = tab.url != state.url;
+            let old_url = std::mem::replace(&mut tab.url, state.url.clone());
             tab.title = title.clone();
-            tab.url = state.url.clone();
             tab.loading = state.loading;
             tab.can_back = state.can_go_back;
             tab.can_forward = state.can_go_forward;
             tab.error = state.error.clone();
             tab.content = content.clone();
             if url_changed {
+                if let Some(scene) = tab.scene.take() {
+                    self.paint_cache.insert(crate::cache::PaintSnapshot {
+                        url: old_url,
+                        scene,
+                        band: tab.band.take(),
+                        grid: tab.grid.take(),
+                    });
+                }
                 tab.scroll = 0;
                 tab.selected = 0;
                 tab.preview = None;
                 tab.scene = None;
                 tab.band = None;
+                tab.grid = None;
                 tab.view_y = 0.0;
                 self.scene_tried.remove(&id);
+                // Back to a page painted before: show it while the fresh
+                // layout is fetched. A changed page replaces it.
+                if let Some(old) = self.paint_cache.take(&state.url) {
+                    tab.scene = Some(old.scene);
+                    tab.band = old.band;
+                    tab.grid = old.grid;
+                }
             }
         }
         self.refresh_scene_for(&id);
@@ -2473,6 +2510,7 @@ impl App {
                         .is_some_and(|scene| Arc::ptr_eq(scene, &done.scene))
                     {
                         tab.band = Some(band);
+                        tab.grid = done.grid;
                     } else {
                         self.mark_full();
                     }
@@ -2482,6 +2520,7 @@ impl App {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == done.tab) {
                     tab.scene = None;
                     tab.band = None;
+                    tab.grid = None;
                 }
                 self.status = message;
             }
@@ -2621,7 +2660,11 @@ impl App {
                 && (band.top + band.height >= tab.view_y + geom.vh - 0.5
                     || band.top + band.height >= scene.height - 0.5)
                 && (band.scale - geom.scale).abs() < 0.06
-        });
+        }) && (!self.graphics.is_halfblocks()
+            || tab
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.width() == geom.area.width));
         if covers && !self.raster_dirty {
             return;
         }
@@ -2631,8 +2674,16 @@ impl App {
         };
         let (top, height) = match &patch {
             Some((_, band)) => (band.top, band.height),
+            None if self.graphics.is_halfblocks() || self.graphics.reuses_bands() => {
+                // Whole cell rows, counted from the top of the page, so the
+                // band's cells line up with the screen at every scroll step.
+                let row = geom.vh / f32::from(geom.area.height.max(1));
+                let top = ((tab.view_y - geom.vh).max(0.0) / row).floor() * row;
+                (top, (geom.vh * 3.0 / row).ceil() * row)
+            }
             None => ((tab.view_y - geom.vh).max(0.0), geom.vh * 3.0),
         };
+        let cells = self.graphics.is_halfblocks().then(|| (geom.area.width, [scene.bg[0], scene.bg[1], scene.bg[2]]));
         let mut images = std::collections::HashMap::new();
         for item in &scene.items {
             if let crate::render::scene::Item::Image { rect, src, .. } = item {
@@ -2671,10 +2722,19 @@ impl App {
                 }
                 None => paint::paint_band(&request),
             };
+            let grid = match (&result, cells) {
+                (Ok(band), Some((cols, bg))) => Some(Arc::new(ui::dots::Grid::band(
+                    &band.image,
+                    cols,
+                    bg,
+                ))),
+                _ => None,
+            };
             let _ = tx.send(RasterDone {
                 tab: id,
                 scene,
                 result,
+                grid,
             });
         });
     }
@@ -2731,12 +2791,15 @@ struct RasterDone {
     tab: String,
     scene: Arc<Scene>,
     result: Result<Band, String>,
+    grid: Option<Arc<ui::dots::Grid>>,
 }
 
 enum Wake {
     Terminal(Option<std::io::Result<Event>>),
     Engine(Option<EngineEvent>),
     Raster(Option<RasterDone>),
+    /// The terminal took the last frame.
+    Idle,
     Tick,
 }
 
@@ -2901,7 +2964,11 @@ pub(crate) fn init_log(dir: &Path) {
         .try_init();
 }
 
-fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+type Screen = Terminal<CrosstermBackend<crate::terminal::AsyncOut>>;
+
+fn setup_terminal(
+    idle: tokio::sync::mpsc::UnboundedSender<()>,
+) -> io::Result<(Screen, crate::terminal::OutState)> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     if let Err(err) = execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide) {
@@ -2909,7 +2976,8 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
         return Err(err);
     }
     let _ = execute!(stdout, EnableMouseCapture);
-    Terminal::new(CrosstermBackend::new(stdout))
+    let (out, state) = crate::terminal::AsyncOut::start(idle);
+    Ok((Terminal::new(CrosstermBackend::new(out))?, state))
 }
 
 struct TerminalGuard;

@@ -954,6 +954,7 @@ fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) ->
     let view_y = tab.view_y;
     let selected = tab.selected;
     let band = tab.band.clone();
+    let grid = tab.grid.clone();
     let key_tab = tab.id.clone();
     app.page_geom = Some(crate::app::PageGeom {
         area,
@@ -975,12 +976,63 @@ fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) ->
         );
         return true;
     };
-    let offset = ((view_y - band.top) * band.scale).round() as i64;
     let outline = if ring {
         scene.hits.get(selected).map(|hit| hit.rect)
     } else {
         None
     };
+    // Half blocks: cells were reduced once, off the input thread, so a scroll
+    // only picks rows. The view snaps to a whole row so rows line up.
+    if let (true, Some(grid)) = (app.graphics.is_halfblocks(), grid) {
+        let row = vh / f32::from(area.height);
+        let first = ((view_y - band.top) / row).round();
+        if grid.width() == area.width && first >= 0.0 {
+            let snapped = band.top + first * row;
+            if let Some(tab) = app.tabs.current_mut() {
+                tab.view_y = snapped;
+            }
+            fill(frame, area, theme.bg);
+            grid.draw_from(frame.buffer_mut(), area, first as u16);
+            if let Some(rect) = outline {
+                outline_cells(frame.buffer_mut(), area, rect, snapped, vw, row, false);
+            }
+            super::dots::overlay_text(frame.buffer_mut(), area, &scene, snapped, vw, vh);
+            return true;
+        }
+    }
+    // Kitty: the band was sent once; scrolling picks which rows of it show.
+    // The selection ring is drawn as plain cells over the image.
+    if app.graphics.reuses_bands() {
+        let row = vh / f32::from(area.height);
+        let first = ((view_y - band.top) / row).round();
+        let total = (band.height / row).round();
+        if first >= 0.0 && total >= 1.0 {
+            let key = format!(
+                "band:{key_tab}:{}:{}x{}",
+                Arc::as_ptr(&band.image) as usize,
+                area.width,
+                area.height
+            );
+            let snapped = band.top + first * row;
+            if app.graphics.paint_band_rows(
+                frame,
+                area,
+                &key,
+                &band.image,
+                total as u16,
+                first as u16,
+            ) {
+                if let Some(tab) = app.tabs.current_mut() {
+                    tab.view_y = snapped;
+                }
+                if let Some(rect) = outline {
+                    outline_cells(frame.buffer_mut(), area, rect, snapped, vw, row, true);
+                }
+                return true;
+            }
+        }
+    }
+    let offset = ((view_y - band.top) * band.scale).round() as i64;
     let key = format!(
         "pg:{key_tab}:{}:{offset}:{}:{}x{}:{}",
         Arc::as_ptr(&band.image) as usize,
@@ -1000,6 +1052,38 @@ fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) ->
         super::dots::overlay_text(frame.buffer_mut(), area, &scene, view_y, vw, vh);
     }
     true
+}
+
+/// Mark the cells on the edge of `rect` orange, to show the selected control.
+/// With `solid` the cells are emptied first.
+fn outline_cells(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    rect: crate::render::scene::Rect,
+    view_y: f32,
+    vw: f32,
+    row: f32,
+    solid: bool,
+) {
+    let cols = f32::from(area.width);
+    let x0 = (rect.x / vw * cols).floor() as i32;
+    let x1 = ((rect.x + rect.w) / vw * cols).ceil() as i32 - 1;
+    let y0 = ((rect.y - view_y) / row).floor() as i32;
+    let y1 = ((rect.y + rect.h - view_y) / row).ceil() as i32 - 1;
+    let color = ratatui::style::Color::Rgb(255, 140, 0);
+    for y in y0.max(0)..=y1.min(i32::from(area.height) - 1) {
+        for x in x0.max(0)..=x1.min(i32::from(area.width) - 1) {
+            if x == x0 || x == x1 || y == y0 || y == y1 {
+                let cell = &mut buffer[(area.x + x as u16, area.y + y as u16)];
+                if solid {
+                    // Over a Kitty image the cell's text is the image, so
+                    // the cell is replaced rather than recoloured.
+                    cell.set_symbol(" ").set_fg(ratatui::style::Color::Reset);
+                }
+                cell.set_bg(color);
+            }
+        }
+    }
 }
 
 /// Cut the visible window out of a painted band, outlining the selected region.

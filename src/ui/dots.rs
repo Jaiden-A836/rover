@@ -47,7 +47,7 @@ fn snap(c: [i32; 3]) -> [u8; 3] {
 const DIFFUSION: f32 = 0.45;
 
 /// One prepared cell.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Glyph {
     symbol: char,
     fg: [u8; 3],
@@ -55,6 +55,7 @@ struct Glyph {
 }
 
 /// A page window already reduced to cells.
+#[derive(Debug)]
 pub struct Grid {
     width: u16,
     height: u16,
@@ -153,6 +154,30 @@ impl Grid {
         }
     }
 
+    /// Reduce a painted band to cells, `cols` wide. The band is padded with
+    /// `bg` to a whole number of cell rows so every row lines up with the page.
+    pub fn band(image: &DynamicImage, cols: u16, bg: [u8; 3]) -> Self {
+        let cell_h = u32::from(super::graphics::HALFBLOCK_CELL.1);
+        let rows = image.height().div_ceil(cell_h).max(1);
+        if image.height() == rows * cell_h {
+            return Self::build(image, cols, rows as u16);
+        }
+        let mut padded =
+            image::RgbaImage::from_pixel(image.width(), rows * cell_h, image::Rgba([bg[0], bg[1], bg[2], 255]));
+        image::imageops::overlay(&mut padded, &image.to_rgba8(), 0, 0);
+        Self::build(&DynamicImage::ImageRgba8(padded), cols, rows as u16)
+    }
+
+    /// Cells across.
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// Cell rows.
+    pub fn rows(&self) -> u16 {
+        self.height
+    }
+
     /// Whether the grid was built for an area of this size.
     pub fn fits(&self, area: Rect) -> bool {
         self.width == area.width && self.height == area.height
@@ -160,10 +185,16 @@ impl Grid {
 
     /// Write the cells into `buffer` at `area`.
     pub fn draw(&self, buffer: &mut Buffer, area: Rect) {
-        for row in 0..self.height.min(area.height) {
+        self.draw_from(buffer, area, 0);
+    }
+
+    /// Write the cells from row `first` down into `buffer` at `area`.
+    pub fn draw_from(&self, buffer: &mut Buffer, area: Rect, first: u16) {
+        let rows = self.height.saturating_sub(first).min(area.height);
+        for row in 0..rows {
             for col in 0..self.width.min(area.width) {
-                let glyph =
-                    self.cells[usize::from(row) * usize::from(self.width) + usize::from(col)];
+                let glyph = self.cells
+                    [usize::from(row + first) * usize::from(self.width) + usize::from(col)];
                 let mut utf8 = [0u8; 4];
                 let cell = &mut buffer[(area.x + col, area.y + row)];
                 cell.set_symbol(glyph.symbol.encode_utf8(&mut utf8));
@@ -528,6 +559,17 @@ fn glyph(pixels: &RgbImage, fine: &RgbImage, x: u32, y: u32) -> Glyph {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn a_band_is_padded_to_whole_cell_rows() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            40,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let grid = Grid::band(&image, 2, [255, 255, 255]);
+        assert_eq!((grid.width(), grid.rows()), (2, 3));
+    }
+
     use super::*;
     use image::Rgba;
 

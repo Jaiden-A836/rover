@@ -10,6 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use ratatui_image::{Resize, StatefulImage};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -137,6 +138,45 @@ fn forced_picker(protocol: ProtocolType) -> Picker {
     picker
 }
 
+/// The protocol a terminal is known to implement, from the environment it
+/// sets. Used only when its answer to the capability query was missing or
+/// late, for example over a slow link.
+fn announced_protocol() -> Option<ProtocolType> {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    protocol_for(
+        &var("TERM_PROGRAM"),
+        &var("TERM"),
+        std::env::var_os("KITTY_WINDOW_ID").is_some(),
+        std::env::var_os("WT_SESSION").is_some(),
+        std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some(),
+    )
+}
+
+fn protocol_for(
+    program: &str,
+    term: &str,
+    kitty_window: bool,
+    windows_terminal: bool,
+    multiplexed: bool,
+) -> Option<ProtocolType> {
+    // A multiplexer swallows graphics sequences unless it passes them through.
+    if multiplexed {
+        return None;
+    }
+    let program = program.to_ascii_lowercase();
+    if kitty_window || term.contains("kitty") || program == "ghostty" || term.contains("ghostty") {
+        return Some(ProtocolType::Kitty);
+    }
+    match program.as_str() {
+        "iterm.app" | "wezterm" | "mintty" => Some(ProtocolType::Iterm2),
+        _ if term.contains("foot") || term.contains("mlterm") || term.contains("contour") => {
+            Some(ProtocolType::Sixel)
+        }
+        _ if windows_terminal => Some(ProtocolType::Sixel),
+        _ => None,
+    }
+}
+
 /// Drawing size of one cell on the half-block path. The page is painted at
 /// twice the two-by-four samples a cell shows, then reduced, so text is smooth.
 pub const HALFBLOCK_CELL: (u16, u16) = (8, 16);
@@ -147,6 +187,8 @@ pub struct Graphics {
     label: &'static str,
     protocols: HashMap<String, StatefulProtocol>,
     grids: HashMap<String, super::dots::Grid>,
+    /// A whole painted band sent to a Kitty terminal once, and the key it was made for.
+    band: Option<(String, SlicedProtocol)>,
 }
 
 impl Graphics {
@@ -157,6 +199,7 @@ impl Graphics {
             label: "text",
             protocols: HashMap::new(),
             grids: HashMap::new(),
+            band: None,
         }
     }
 
@@ -168,6 +211,7 @@ impl Graphics {
             label: "half blocks",
             protocols: HashMap::new(),
             grids: HashMap::new(),
+            band: None,
         }
     }
 
@@ -198,7 +242,10 @@ impl Graphics {
             Ok(picker) if !matches!(picker.protocol_type(), ProtocolType::Halfblocks) => {
                 Self::from_picker(picker)
             }
-            _ => Self::from_picker(forced_picker(ProtocolType::Halfblocks)),
+            _ => match announced_protocol() {
+                Some(protocol) => Self::from_picker(forced_picker(protocol)),
+                None => Self::from_picker(forced_picker(ProtocolType::Halfblocks)),
+            },
         }
     }
 
@@ -221,6 +268,66 @@ impl Graphics {
             let size = picker.font_size();
             (size.width.max(1), size.height.max(1))
         })
+    }
+
+    /// Whether the page is drawn once per painted band and scrolled by
+    /// choosing which rows of it show, instead of sending every view again.
+    ///
+    /// Only Kitty, and only when `ROVER_KITTY_REUSE` is set: this path has
+    /// been checked against the escape sequences it writes but not yet in a
+    /// real Kitty terminal.
+    pub fn reuses_bands(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("ROVER_KITTY_REUSE").is_some_and(|v| v != "0"));
+        on && self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| matches!(picker.protocol_type(), ProtocolType::Kitty))
+    }
+
+    /// Show `rows` terminal rows of a painted band starting at row `first`.
+    ///
+    /// The band is encoded and transmitted the first time `key` is seen, and
+    /// later calls with the same key only place rows of it. Returns false when
+    /// the band cannot be drawn this way (too tall for Kitty's row numbering,
+    /// or encoding failed), so the caller can use the ordinary path.
+    pub fn paint_band_rows(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        key: &str,
+        band: &DynamicImage,
+        total_rows: u16,
+        first: u16,
+    ) -> bool {
+        // Kitty names rows with a fixed table of 297 marks.
+        if total_rows > 297 || u32::from(first) + u32::from(area.height) > u32::from(total_rows) {
+            return false;
+        }
+        let Some(picker) = &self.picker else {
+            return false;
+        };
+        if self.band.as_ref().is_none_or(|(have, _)| have != key) {
+            let size = ratatui::layout::Size::new(area.width, total_rows);
+            match SlicedProtocol::new_with_resize(
+                picker,
+                band.clone(),
+                size,
+                Resize::Scale(Some(FilterType::Triangle)),
+            ) {
+                Ok(protocol) => self.band = Some((key.to_string(), protocol)),
+                Err(_) => return false,
+            }
+        }
+        let Some((_, protocol)) = &self.band else {
+            return false;
+        };
+        let position = SignedPosition {
+            x: 0,
+            y: -(first as i16),
+        };
+        frame.render_widget(SlicedImage::new(protocol, position), area);
+        true
     }
 
     /// Whether the page is carried by coloured half-block cells.
@@ -301,6 +408,7 @@ impl Graphics {
             label,
             protocols: HashMap::new(),
             grids: HashMap::new(),
+            band: None,
         }
     }
 }
@@ -321,6 +429,25 @@ mod tests {
 
     use super::*;
     use image::{ImageBuffer, Rgba};
+
+    #[test]
+    fn known_terminals_map_to_their_protocol() {
+        let kitty = protocol_for("", "xterm-kitty", false, false, false);
+        assert_eq!(kitty, Some(ProtocolType::Kitty));
+        let iterm = protocol_for("iTerm.app", "xterm-256color", false, false, false);
+        assert_eq!(iterm, Some(ProtocolType::Iterm2));
+        let wez = protocol_for("WezTerm", "xterm-256color", false, false, false);
+        assert_eq!(wez, Some(ProtocolType::Iterm2));
+        let foot = protocol_for("", "foot", false, false, false);
+        assert_eq!(foot, Some(ProtocolType::Sixel));
+        let apple = protocol_for("Apple_Terminal", "xterm-256color", false, false, false);
+        assert_eq!(apple, None);
+    }
+
+    #[test]
+    fn multiplexers_get_no_protocol_hint() {
+        assert_eq!(protocol_for("iTerm.app", "screen", false, false, true), None);
+    }
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -378,6 +505,53 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol().to_string())
             .collect()
+    }
+
+    /// Scrolling a Kitty band sends the pixels once; later views only place rows.
+    #[test]
+    fn kitty_band_is_sent_once_and_scrolled_by_rows() {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let mut graphics = Graphics::from_picker(picker);
+        let (cw, ch) = graphics.cell_size().unwrap();
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            u32::from(cw) * 10,
+            u32::from(ch) * 12,
+            image::Rgba([200, 30, 30, 255]),
+        ));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 8)).unwrap();
+        let mut view = |graphics: &mut Graphics, first: u16| -> String {
+            terminal.clear().unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = Rect::new(0, 0, 10, 4);
+                    assert!(graphics.paint_band_rows(frame, area, "b", &image, 12, first));
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol().to_string())
+                .collect()
+        };
+        let first = view(&mut graphics, 0);
+        let second = view(&mut graphics, 5);
+        assert!(first.contains("\x1b_G"), "the first view sends the image");
+        assert!(!second.contains("\x1b_G"), "scrolling must not send it again");
+        assert!(second.contains('\u{10EEEE}'));
+        assert_ne!(first.replace("\x1b_G", ""), second);
+        // Rows past the band cannot be shown this way.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = Rect::new(0, 0, 10, 4);
+                assert!(!graphics.paint_band_rows(frame, area, "b", &image, 12, 10));
+            })
+            .unwrap();
     }
 
     /// A drawing smaller than its area (a small band on a very wide or

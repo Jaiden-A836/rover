@@ -40,6 +40,8 @@ pub struct Tab {
     pub view_y: f32,
     /// Painted pixels near the viewport.
     pub band: Option<Band>,
+    /// The band reduced to terminal cells, when the page is drawn as half blocks.
+    pub grid: Option<Arc<crate::ui::dots::Grid>>,
 }
 
 impl Tab {
@@ -60,6 +62,7 @@ impl Tab {
             scene: None,
             view_y: 0.0,
             band: None,
+            grid: None,
         }
     }
 

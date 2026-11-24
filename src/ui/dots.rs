@@ -18,6 +18,9 @@ pub const SAMPLES: (u32, u32) = (2, 4);
 /// Luminance spread below which a cell is drawn as a half block.
 const FLAT: i32 = 20;
 
+/// Luminance spread at or above which thin ink is drawn as Braille dots.
+const SHARP: i32 = 110;
+
 /// One prepared cell.
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -203,6 +206,65 @@ fn average(pixels: &[&Rgb<u8>]) -> [u8; 3] {
 /// Braille dot bit for the sample at (`col`, `row`) of a cell.
 const DOT: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
+/// Quadrant block for each mask (bit 1 upper left, 2 upper right, 4 lower
+/// left, 8 lower right).
+const QUADRANT: [char; 16] = [
+    ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+];
+
+/// The two-colour quadrant block closest to the cell's samples.
+fn quadrants(cell: &[(&Rgb<u8>, usize, usize)]) -> Glyph {
+    let quarter = |p: &(&Rgb<u8>, usize, usize)| (p.1 / 2) * 2 + p.2;
+    let bit = |q: usize| match q {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let mut best: Option<(u64, Glyph)> = None;
+    for mask in [3usize, 5, 1, 2, 4, 8, 6, 9, 7, 11, 13, 14, 10, 12] {
+        let (mut on, mut off) = (Vec::new(), Vec::new());
+        for p in cell {
+            if mask & bit(quarter(p)) != 0 {
+                on.push(p.0);
+            } else {
+                off.push(p.0);
+            }
+        }
+        let (fg, bg) = (average(&on), average(&off));
+        let error: u64 = cell
+            .iter()
+            .map(|p| {
+                let m = if mask & bit(quarter(p)) != 0 { fg } else { bg };
+                (0..3)
+                    .map(|i| {
+                        let d = i64::from(p.0[i]) - i64::from(m[i]);
+                        (d * d) as u64
+                    })
+                    .sum::<u64>()
+            })
+            .sum();
+        if best.as_ref().is_none_or(|(e, _)| error < *e) {
+            best = Some((
+                error,
+                Glyph {
+                    symbol: QUADRANT[mask],
+                    fg,
+                    bg,
+                },
+            ));
+        }
+    }
+    best.map_or(
+        Glyph {
+            symbol: ' ',
+            fg: [0; 3],
+            bg: [0; 3],
+        },
+        |(_, g)| g,
+    )
+}
+
 fn glyph(pixels: &RgbImage, x: u32, y: u32) -> Glyph {
     let mut cell: Vec<(&Rgb<u8>, usize, usize)> = Vec::with_capacity(8);
     for row in 0..4usize {
@@ -228,6 +290,12 @@ fn glyph(pixels: &RgbImage, x: u32, y: u32) -> Glyph {
     let dark = lumas.iter().filter(|l| **l <= threshold).count();
     // The smaller side is the "ink"; equal sides take the darker one.
     let ink_is_dark = dark <= cell.len() - dark;
+    let ink_count = dark.min(cell.len() - dark);
+    // Photos and soft edges keep their colour in quadrants; Braille is for
+    // sharp, thin ink such as icons and rules.
+    if high - low < SHARP || ink_count > 3 {
+        return quadrants(&cell);
+    }
     let mut mask = 0u32;
     let (mut ink, mut paper) = (Vec::new(), Vec::new());
     for ((p, row, col), l) in cell.iter().zip(&lumas) {

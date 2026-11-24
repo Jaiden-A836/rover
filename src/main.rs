@@ -25,10 +25,25 @@ struct Cli {
     /// Launch the selected browser, open a test page, and exit.
     #[arg(long)]
     check_browser: bool,
+    /// Draw a test card with the terminal graphics Rover detects, then exit.
+    #[arg(long)]
+    check_graphics: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.check_graphics {
+        return match rover::ui::graphics::check_card() {
+            Ok(label) => {
+                println!("graphics: {label}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("rover: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let startup = Startup {
         data_dir: cli.data_dir.clone(),
         browser: cli.browser,

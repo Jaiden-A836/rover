@@ -2286,6 +2286,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "termwiz",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",

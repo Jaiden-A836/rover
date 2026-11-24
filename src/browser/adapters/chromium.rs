@@ -305,6 +305,40 @@ impl BrowserAdapter for ChromiumAdapter {
         parse_extraction(&text)
     }
 
+    async fn frame_scene(
+        &mut self,
+        _target: &str,
+        src: &str,
+    ) -> Result<Option<String>, RoverError> {
+        // Frames from another site run in their own process and are separate
+        // targets. Reading one needs no second download of the frame.
+        let infos = self
+            .browser()?
+            .call("Target.getTargets", json!({}), Duration::from_secs(5))
+            .await?;
+        let wanted = src.split('#').next().unwrap_or(src);
+        let id = infos
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter().find_map(|info| {
+                    let kind = info.get("type").and_then(Value::as_str)?;
+                    let url = info.get("url").and_then(Value::as_str)?;
+                    (kind == "iframe" && url.split('#').next() == Some(wanted))
+                        .then(|| info.get("targetId").and_then(Value::as_str))
+                        .flatten()
+                })
+            });
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let socket = format!("ws://127.0.0.1:{}/devtools/page/{id}", self.port);
+        ensure_loopback_ws(&socket)?;
+        let client = WsClient::connect(&socket).await?;
+        let text = cdp::evaluate(&client, crate::render::script::scene_script()).await?;
+        Ok(Some(text))
+    }
+
     async fn page_probe(&mut self, target: &str) -> Result<String, RoverError> {
         cdp::evaluate(
             self.page_mut(target)?,
@@ -363,6 +397,11 @@ impl BrowserAdapter for ChromiumAdapter {
     ) -> Result<Vec<u8>, RoverError> {
         if let Some(bytes) = crate::media::data_url_bytes(src) {
             return Ok(bytes);
+        }
+        if id.is_empty() {
+            // The element belongs to a frame from another site, so only its
+            // address can be fetched.
+            return cdp::load_resource(self.page_mut(target)?, src).await;
         }
         let text = cdp::evaluate(self.page_mut(target)?, &image_script(id)).await?;
         match parse_image_payload(&text)? {

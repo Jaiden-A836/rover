@@ -224,6 +224,9 @@ pub struct App {
     raster_rx: tokio::sync::mpsc::UnboundedReceiver<RasterDone>,
     raster_busy: bool,
     raster_dirty: bool,
+    /// With `raster_dirty`: repaint everything, not just `raster_span`.
+    raster_full: bool,
+    raster_span: Option<(f32, f32)>,
     scene_busy: bool,
     probe_busy: bool,
     /// When the page layout was last read, and how many reads in a row changed it.
@@ -342,6 +345,8 @@ impl App {
             raster_rx,
             raster_busy: false,
             raster_dirty: false,
+            raster_full: false,
+            raster_span: None,
             scene_busy: false,
             probe_busy: false,
             scene_at: Instant::now(),
@@ -1872,7 +1877,30 @@ impl App {
     ) {
         if let Some(image) = image {
             self.images.insert_ready(&src, image);
-            self.raster_dirty = true;
+            // Only the places that draw this image need repainting.
+            let span = self
+                .tabs
+                .current()
+                .and_then(|tab| tab.scene.as_ref())
+                .map(|scene| {
+                    scene
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            crate::render::scene::Item::Image { rect, src: s, .. } if *s == src => {
+                                Some((rect.y, rect.y + rect.h))
+                            }
+                            _ => None,
+                        })
+                        .fold(None, |acc: Option<(f32, f32)>, (a, b)| {
+                            Some(acc.map_or((a, b), |(x, y)| (x.min(a), y.max(b))))
+                        })
+                });
+            match span {
+                Some(Some((a, b))) => self.mark_span(a, b),
+                Some(None) => {}
+                None => self.mark_full(),
+            }
             return;
         }
         let message = error.unwrap_or_else(|| "the image could not be shown".into());
@@ -2316,40 +2344,53 @@ impl App {
 
     fn install_scene(&mut self, id: String, scene: Scene) {
         self.scene_busy = false;
-        let unchanged = self
-            .tabs
-            .tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .and_then(|tab| tab.scene.as_ref())
-            .is_some_and(|old| {
-                old.width == scene.width
-                    && old.height == scene.height
-                    && old.bg == scene.bg
-                    && old.items == scene.items
-                    && old.hits == scene.hits
-            });
         self.scene_at = Instant::now();
-        if unchanged {
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let change = tab.scene.as_ref().map(|old| scene.changed_span(old));
+        let hits_same = tab.scene.as_ref().is_some_and(|old| old.hits == scene.hits);
+        if matches!(change, Some(Some(None))) && hits_same {
             // Only the counter moved. Keep the painted band.
             self.scene_churn = 0;
-            if let Some(old) = self
-                .tabs
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.id == id)
-                .and_then(|tab| tab.scene.as_mut())
-            {
+            if let Some(old) = tab.scene.as_mut() {
                 Arc::make_mut(old).rev = scene.rev;
             }
             return;
         }
         self.scene_churn = self.scene_churn.saturating_add(1);
+        // Keep the selected link selected when the page shifts under it.
+        let kept = tab
+            .scene
+            .as_ref()
+            .and_then(|old| old.hits.get(tab.selected))
+            .and_then(|hit| scene.hits.iter().position(|next| next.id == hit.id));
+        tab.selected = kept.unwrap_or(tab.selected.min(scene.hits.len().saturating_sub(1)));
+        tab.view_y = tab.view_y.min((scene.height - 1.0).max(0.0));
         let scene = Arc::new(scene);
-        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
-            tab.scene = Some(scene);
+        tab.scene = Some(scene);
+        match change {
+            Some(Some(None)) => {}
+            Some(Some(Some((from, to)))) => self.mark_span(from, to),
+            _ => self.mark_full(),
         }
+    }
+
+    fn mark_full(&mut self) {
         self.raster_dirty = true;
+        self.raster_full = true;
+        self.raster_span = None;
+    }
+
+    /// Something changed between `from` and `to` (page pixels) only.
+    fn mark_span(&mut self, from: f32, to: f32) {
+        self.raster_dirty = true;
+        if !self.raster_full {
+            self.raster_span = Some(match self.raster_span {
+                Some((a, b)) => (a.min(from), b.max(to)),
+                None => (from, to),
+            });
+        }
     }
 
     fn install_raster(&mut self, done: RasterDone) {
@@ -2364,7 +2405,7 @@ impl App {
                     {
                         tab.band = Some(band);
                     } else {
-                        self.raster_dirty = true;
+                        self.mark_full();
                     }
                 }
             }
@@ -2414,10 +2455,10 @@ impl App {
                     Ok(image) => self.images.insert_ready(src, Arc::new(image)),
                     Err(err) => self.images.insert_failed(src, err),
                 }
-                self.raster_dirty = true;
+                self.mark_full();
                 continue;
             }
-            if id.is_empty() {
+            if id.is_empty() && !src.starts_with("http") {
                 continue;
             }
             let distance = (rect.y + rect.h / 2.0 - centre).abs();
@@ -2496,8 +2537,14 @@ impl App {
         if covers && !self.raster_dirty {
             return;
         }
-        let top = (tab.view_y - geom.vh).max(0.0);
-        let height = geom.vh * 3.0;
+        let patch = match (covers, self.raster_full, self.raster_span, tab.band.clone()) {
+            (true, false, Some(span), Some(band)) => Some((span, band)),
+            _ => None,
+        };
+        let (top, height) = match &patch {
+            Some((_, band)) => (band.top, band.height),
+            None => ((tab.view_y - geom.vh).max(0.0), geom.vh * 3.0),
+        };
         let mut images = std::collections::HashMap::new();
         for item in &scene.items {
             if let crate::render::scene::Item::Image { rect, src, .. } = item {
@@ -2519,8 +2566,15 @@ impl App {
         let tx = self.raster_tx.clone();
         self.raster_busy = true;
         self.raster_dirty = false;
+        self.raster_full = false;
+        self.raster_span = None;
         tokio::task::spawn_blocking(move || {
-            let result = paint::paint_band(&request);
+            let result = match patch {
+                Some((span, band)) => {
+                    paint::patch_band(&band, &request.scene, request.images, span)
+                }
+                None => paint::paint_band(&request),
+            };
             let _ = tx.send(RasterDone {
                 tab: id,
                 scene,

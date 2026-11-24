@@ -265,3 +265,210 @@ async fn scene_covers_many_lazy_images_shadows_iframes_and_dynamic_changes() {
     );
     let _ = launched.adapter.disconnect().await;
 }
+
+/// Stacking contexts, masks, text and inset shadows, and background sprites as
+/// the browser reports them.
+#[tokio::test]
+async fn scene_orders_stacking_contexts_and_reports_masks_and_shadows() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::scene::{Item, Scene};
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    // The child has z-index 9999 but lives inside a context with z-index 1, so
+    // the later sibling with z-index 2 must paint above it.
+    let html = r#"<!DOCTYPE html><html><body style="margin:0">
+      <div style="position:relative;z-index:1;width:100px;height:100px;background:rgb(1,1,1)">
+        <div style="position:absolute;z-index:9999;width:50px;height:50px;background:rgb(2,2,2)"></div>
+      </div>
+      <div style="position:absolute;top:0;left:0;z-index:2;width:30px;height:30px;background:rgb(3,3,3)"></div>
+      <p style="text-shadow:2px 2px 4px rgb(9,8,7);color:#000">shadowed</p>
+      <div style="width:60px;height:30px;box-shadow:inset 0 0 8px rgb(5,5,5)"></div>
+      <div style="width:24px;height:24px;background:red;-webkit-mask-image:url(data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2210%22%20height%3D%2210%22%3E%3Ccircle%20cx%3D%225%22%20cy%3D%225%22%20r%3D%225%22%2F%3E%3C%2Fsvg%3E);-webkit-mask-size:contain"></div>
+      <div style="width:40px;height:20px;background:url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) -10px 0 no-repeat"></div>
+    </body></html>"#;
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let url = format!("data:text/html,{}", urlencoding::encode(html));
+    let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 600, 600)
+        .await
+        .expect("scene");
+    let _ = launched.adapter.disconnect().await;
+    let scene = Scene::parse(&text).expect("parse");
+
+    let index_of = |wanted: [u8; 3]| {
+        scene
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Box { bg: Some(bg), .. } if bg[..3] == wanted))
+    };
+    let parent = index_of([1, 1, 1]).expect("parent box");
+    let child = index_of([2, 2, 2]).expect("child box");
+    let sibling = index_of([3, 3, 3]).expect("sibling box");
+    assert!(parent < child, "a context paints its own background first");
+    assert!(
+        child < sibling,
+        "z-index inside a context never beats a later context with a higher z-index"
+    );
+    assert!(
+        scene.items.iter().any(
+            |item| matches!(item, Item::Text { sh, .. } if sh.iter().any(|s| s.c[..3] == [9, 8, 7]))
+        ),
+        "text shadow is reported"
+    );
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Box { ins, .. } if !ins.is_empty())),
+        "inset shadow is reported"
+    );
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Image { tint: Some(c), .. } if c[0] > 200)),
+        "mask image is reported with the element's color"
+    );
+    assert!(
+        scene.items.iter().any(|item| matches!(
+            item,
+            Item::Image { pos: Some([(x, false), _]), .. } if (*x + 10.0).abs() < 0.1
+        )),
+        "background position is reported"
+    );
+}
+
+/// A frame from another site is read from its own browser target and placed
+/// into the page's scene.
+#[tokio::test]
+async fn cross_origin_frames_are_embedded_in_the_scene() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::scene::{Item, Scene};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let body = if path.starts_with("/inner") {
+                    "<body style='margin:0;background:rgb(7,8,9)'><p style='color:#fff;margin:8px'>INNER FRAME TEXT</p></body>"
+                        .to_string()
+                } else {
+                    format!(
+                        "<body style='margin:0'><p>outer</p><iframe src='http://localhost:{port}/inner' style='border:0;width:300px;height:120px'></iframe></body>"
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let tab = launched
+        .adapter
+        .create_tab(Some(&format!("http://127.0.0.1:{port}/")))
+        .await
+        .expect("tab");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 800, 600)
+        .await
+        .expect("scene");
+    let mut scene = Scene::parse(&text).expect("parse");
+    let frames = scene.frames();
+    assert_eq!(frames.len(), 1, "the other-site frame is reported");
+    let mut loaded = std::collections::HashMap::new();
+    for (index, src, _, _) in frames {
+        // The frame may still be loading; ask again for a few seconds.
+        for _ in 0..40 {
+            let inner = launched
+                .adapter
+                .frame_scene(&tab.target_id, &src)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|text| Scene::parse(&text).ok());
+            if let Some(inner) = inner {
+                if inner
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Text { s, .. } if s.contains("INNER")))
+                {
+                    loaded.insert(index, inner);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        assert!(loaded.contains_key(&index), "the frame target was read");
+    }
+    let _ = launched.adapter.disconnect().await;
+    scene.embed_frames(loaded);
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Text { s, rect, .. } if s.contains("INNER") && rect.y < 140.0)),
+        "the frame's text sits inside the page"
+    );
+    let boxes: Vec<_> = scene
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Box { bg, rect, .. } => Some((*bg, rect.w)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Box { bg: Some(bg), .. } if bg[..3] == [7, 8, 9])),
+        "frame background missing; boxes: {boxes:?}"
+    );
+    assert!(scene.frames().is_empty());
+}

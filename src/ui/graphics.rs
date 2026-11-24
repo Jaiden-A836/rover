@@ -13,6 +13,69 @@ use ratatui_image::{Resize, StatefulImage};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 
+/// Draw a test card with the same path the page view uses and wait for a key.
+///
+/// This is how a person checks a terminal by eye: `rover --check-graphics`.
+/// It returns the protocol label it detected.
+pub fn check_card() -> std::io::Result<&'static str> {
+    use ratatui::layout::{Constraint, Layout};
+    use ratatui::text::Line;
+    use ratatui::widgets::Paragraph;
+
+    let mut terminal = ratatui::try_init()?;
+    let mut graphics = Graphics::detect(true);
+    let label = graphics.label();
+    let mut card = image::RgbaImage::new(480, 240);
+    for (x, y, pixel) in card.enumerate_pixels_mut() {
+        let edge = x < 4 || y < 4 || x >= 476 || y >= 236;
+        let shade = 140 + (x % 120) as u8;
+        *pixel = image::Rgba(if edge {
+            [255, 255, 255, 255]
+        } else {
+            match (x < 240, y < 120) {
+                (true, true) => [shade, 30, 30, 255],
+                (false, true) => [30, shade, 30, 255],
+                (true, false) => [30, 30, shade, 255],
+                (false, false) => [shade, shade, 30, 255],
+            }
+        });
+    }
+    let card = DynamicImage::ImageRgba8(card);
+    let result = loop {
+        let drawn = terminal.draw(|frame| {
+            let [top, rest] =
+                Layout::vertical([Constraint::Length(4), Constraint::Min(4)]).areas(frame.area());
+            let help = format!(
+                "Graphics protocol detected: {}\nExpected: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border, no gaps or tearing.\nResize the window: the card should rescale. Press any key to quit.",
+                graphics.label()
+            );
+            frame.render_widget(Paragraph::new(help), top);
+            if !graphics.paint(frame, rest, "card", &card) {
+                frame.render_widget(
+                    Paragraph::new(Line::from(
+                        "This terminal answered no graphics protocol, so Rover uses its text view.",
+                    )),
+                    rest,
+                );
+            }
+        });
+        if let Err(err) = drawn {
+            break Err(err);
+        }
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(key))
+                if key.kind == crossterm::event::KeyEventKind::Press =>
+            {
+                break Ok(label);
+            }
+            Ok(_) => {}
+            Err(err) => break Err(err),
+        }
+    };
+    ratatui::restore();
+    result
+}
+
 /// The graphics path chosen for this process.
 pub struct Graphics {
     picker: Option<Picker>,
@@ -132,6 +195,7 @@ impl Graphics {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
@@ -207,5 +271,85 @@ mod tests {
     #[test]
     fn sixel_writes_sixel_escapes() {
         assert!(escapes(ProtocolType::Sixel).contains("\x1bP"));
+    }
+
+    /// Decode what Rover wrote with WezTerm's escape parser, which is code
+    /// separate from the encoder. This proves the sequences are well formed and
+    /// carry the right image; it does not prove any terminal draws them.
+    fn parsed(protocol: ProtocolType) -> Vec<termwiz::escape::Action> {
+        termwiz::escape::parser::Parser::new().parse_as_vec(escapes(protocol).as_bytes())
+    }
+
+    fn data_len(data: &termwiz::escape::apc::KittyImageData) -> usize {
+        match data {
+            termwiz::escape::apc::KittyImageData::Direct(text) => text.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn kitty_sequence_decodes_to_the_painted_image() {
+        use termwiz::escape::Action;
+        use termwiz::escape::apc::KittyImage;
+        let mut width_height = None;
+        let mut bytes = 0usize;
+        for action in parsed(ProtocolType::Kitty) {
+            if let Action::KittyImage(image) = action {
+                match *image {
+                    KittyImage::TransmitDataAndDisplay { transmit, .. } => {
+                        width_height = Some((transmit.width, transmit.height));
+                        bytes += data_len(&transmit.data);
+                    }
+                    KittyImage::TransmitData { transmit, .. } => {
+                        bytes += data_len(&transmit.data);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(width_height, Some((Some(70), Some(80))));
+        assert!(bytes >= 70 * 80 * 4, "all RGBA bytes arrive: {bytes}");
+    }
+
+    #[test]
+    fn iterm2_sequence_decodes_to_the_painted_image() {
+        use termwiz::escape::Action;
+        use termwiz::escape::osc::{ITermDimension, ITermProprietary, OperatingSystemCommand};
+        let file = parsed(ProtocolType::Iterm2)
+            .into_iter()
+            .find_map(|action| match action {
+                Action::OperatingSystemCommand(command) => match *command {
+                    OperatingSystemCommand::ITermProprietary(ITermProprietary::File(file)) => {
+                        Some(file)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("an iTerm2 inline image");
+        assert_eq!(file.width, ITermDimension::Pixels(70));
+        assert_eq!(file.height, ITermDimension::Pixels(80));
+        let decoded = image::load_from_memory(&file.data)
+            .expect("a PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (70, 80));
+        assert_eq!(decoded.get_pixel(30, 30).0, [200, 30, 30, 255]);
+    }
+
+    #[test]
+    fn sixel_sequence_decodes_to_the_painted_image() {
+        use termwiz::escape::Action;
+        let sixel = parsed(ProtocolType::Sixel)
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Sixel(sixel) => Some(sixel),
+                _ => None,
+            })
+            .expect("a sixel image");
+        assert_eq!(
+            (sixel.pixel_width, sixel.pixel_height),
+            (Some(70), Some(80))
+        );
+        assert!(!sixel.data.is_empty());
     }
 }

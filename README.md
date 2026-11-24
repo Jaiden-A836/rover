@@ -209,24 +209,28 @@ cargo build --release
 ## Limitations
 
 - Rover does not ship a browser. It needs an installed Chromium-family browser or Firefox to run the page's HTML, CSS and JavaScript headlessly. Rover paints the result itself.
-- Supported painting: backgrounds, two-stop gradients, borders, rounded corners, outer box shadows, text, images (including lazy-loaded ones), SVG, canvas, form controls, same-origin iframes, and the CSS filters blur, grayscale, brightness, contrast, invert and saturate on boxes and images.
-- Not supported: CSS masks (masked boxes are skipped), inset shadows, text shadows, filters on text, cross-origin iframes, video playback, and exact stacking order. Overlap is ordered by z-index, then positioned or transformed elements, then document order.
+- Supported painting: backgrounds, two-stop gradients, borders, rounded corners, outer and inset box shadows, text with text shadows, images (including lazy-loaded ones) with `object-position`, background position, size and repeat, SVG, canvas, form controls, same-origin and cross-origin iframes, `mask-image: url(...)` icons (painted in the element's color), and the CSS filters blur, grayscale, brightness, contrast, invert and saturate on boxes and images.
+- Text is fitted to the width the browser measured for each line, so a missing web font changes the letter shapes and spacing but not where lines and links sit. Rover uses the fonts installed on your system and does not download page fonts.
+- Cross-origin iframes are read from the browser's own frame target (Chromium family only). Their content is drawn, but links, fields and buttons inside them cannot be clicked from Rover.
+- Not supported: gradient masks (the element is drawn unmasked), more than two gradient stops, filters on text, `backdrop-filter`, blend modes, video playback, and the full CSS paint order of floats and inline content. Stacking contexts and z-index are ordered as the CSS spec describes for positioned elements, opacity, transforms and filters.
 - Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again.
-- Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing), and repaints only when the layout differs.
+- Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing). When only part of the page differs, or an image arrives, Rover repaints just those rows of the painted band and keeps the rest. The selected link stays selected when the layout shifts.
 - The drawn view needs a terminal with Kitty, iTerm2, or Sixel graphics. Other terminals use the text view.
 
 ## Testing the drawn view by hand
 
-Automated tests cover the layout reader (against a real headless Chromium), the painter, and the escape sequences each protocol produces. They do not run inside Kitty, iTerm2 or a Sixel terminal. To check a terminal yourself:
+What is tested without a graphics terminal: the layout reader runs against a real headless Chromium; the painter is checked pixel by pixel; and the Kitty, iTerm2 and Sixel output is decoded again with WezTerm's escape parser (`termwiz`, a separate implementation) to confirm each sequence is well formed and carries the right image. None of that runs inside Kitty, iTerm2 or a Sixel terminal, so how those terminals draw, scroll, clear and resize Rover's output is **not verified**.
 
-1. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later. Rover shows the page as drawn pixels; in any other terminal it shows the text view.
-2. Open `https://en.wikipedia.org/wiki/Terminal_emulator`. Check the text, the logo and the thumbnails.
-3. Scroll with `j`, `k`, space and the mouse wheel to the bottom and back. Images further down should appear as you approach them.
-4. Press `j` and `k` and check that the orange outline moves between links. Press `enter` on a link. Click a link and a form field with the mouse.
-5. Resize the window. The page should reflow after a moment.
-6. Open a page that changes by itself, for example `https://time.is`. The text should update about once a second.
-7. Press `f2` to switch to the text view and back.
+To check a terminal yourself:
 
-Note the terminal, its version, and anything that looks wrong.
-- Download completion is reported. Byte-by-byte progress is not.
-- Quit from the terminal.
+1. Run `rover --check-graphics` in the terminal. It prints the protocol it detected and draws a test card: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border. Resize the window and the card should rescale. `graphics: text` means the terminal answered no protocol.
+2. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later.
+3. Open `https://en.wikipedia.org/wiki/Terminal_emulator`. Check the text, the logo and the thumbnails.
+4. Scroll with `j`, `k`, space and the mouse wheel to the bottom and back. Images further down should appear as you approach them, without flicker.
+5. Press `j` and `k` and check that the orange outline moves between links. Press `enter` on a link. Click a link and a form field with the mouse.
+6. Resize the window. The page should reflow after a moment, with no leftover image fragments.
+7. Open a page that changes by itself, for example `https://time.is`. The text should update about once a second without the whole page flashing.
+8. Press `f2` to switch to the text view and back. Switch tabs and back. No stale image should remain.
+9. Quit with `q`. The terminal should be left clean.
+
+Report the terminal name and version and anything that looks wrong. Do not treat a protocol as working until every step passes in it.

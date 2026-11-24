@@ -394,7 +394,17 @@ async fn dispatch(
         EngineCommand::Scene { tab, width, height } => {
             let target = target_of(tabs, &tab)?;
             let text = adapter.page_scene(&target, width, height).await?;
-            let scene = crate::render::scene::Scene::parse(&text)?;
+            let mut scene = crate::render::scene::Scene::parse(&text)?;
+            let mut loaded = std::collections::HashMap::new();
+            for (index, src, _, _) in scene.frames().into_iter().take(4) {
+                let inner = adapter.frame_scene(&target, &src).await.ok().flatten();
+                if let Some(inner) =
+                    inner.and_then(|text| crate::render::scene::Scene::parse(&text).ok())
+                {
+                    loaded.insert(index, inner);
+                }
+            }
+            scene.embed_frames(loaded);
             let _ = events.send(EngineEvent::Scene {
                 tab,
                 scene: Box::new(scene),

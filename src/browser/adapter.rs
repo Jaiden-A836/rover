@@ -72,6 +72,18 @@ pub trait BrowserAdapter: Send {
         height: u32,
     ) -> Result<String, RoverError>;
 
+    /// Read the layout of a frame that belongs to another site, as JSON text.
+    ///
+    /// `src` is the frame's address. Browsers that cannot reach such a frame
+    /// return `None`, and Rover leaves the frame empty.
+    async fn frame_scene(
+        &mut self,
+        _target: &str,
+        _src: &str,
+    ) -> Result<Option<String>, RoverError> {
+        Ok(None)
+    }
+
     /// Ask whether the page changed since the last scene, as JSON text.
     ///
     /// This is a few bytes of counters, not a layout read.

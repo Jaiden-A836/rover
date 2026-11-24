@@ -20,6 +20,20 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// The overlap of two rectangles, possibly empty.
+    pub fn intersect(self, other: Rect) -> Rect {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = (self.x + self.w).min(other.x + other.w);
+        let y2 = (self.y + self.h).min(other.y + other.h);
+        Rect {
+            x: x1,
+            y: y1,
+            w: (x2 - x1).max(0.0),
+            h: (y2 - y1).max(0.0),
+        }
+    }
+
     /// Whether the point is inside.
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
@@ -70,6 +84,9 @@ pub enum Item {
         /// Outer box shadows, painted below the box.
         #[serde(default)]
         sh: Vec<Shadow>,
+        /// Inset box shadows, painted inside the border.
+        #[serde(default)]
+        ins: Vec<Shadow>,
         /// CSS filter functions applied to this box: name and amount.
         #[serde(default)]
         fl: Vec<(String, f32)>,
@@ -104,6 +121,22 @@ pub enum Item {
         /// Letter spacing in pixels.
         #[serde(default)]
         ls: f32,
+        /// Text shadows.
+        #[serde(default)]
+        sh: Vec<Shadow>,
+        /// Clip rectangle from an ancestor.
+        #[serde(default)]
+        clip: Option<Rect>,
+    },
+    /// A frame from another site. Rover replaces it with that frame's own
+    /// items before the scene reaches the painter.
+    #[serde(rename = "frame")]
+    Frame {
+        /// Bounds.
+        #[serde(flatten)]
+        rect: Rect,
+        /// The frame's address.
+        src: String,
         /// Clip rectangle from an ancestor.
         #[serde(default)]
         clip: Option<Rect>,
@@ -128,6 +161,19 @@ pub enum Item {
         /// Opacity from 0 to 1.
         #[serde(default = "one")]
         o: f32,
+        /// Position of the image in its box: each axis is a value and whether
+        /// it is a percentage (otherwise CSS pixels).
+        #[serde(default)]
+        pos: Option<[(f32, bool); 2]>,
+        /// Explicit size: each axis is a value and a kind (0 auto, 1 px, 2 %).
+        #[serde(default)]
+        sz: Option<[(f32, u8); 2]>,
+        /// `repeat`, `repeat-x`, `repeat-y`, or `no-repeat`.
+        #[serde(default)]
+        rep: String,
+        /// Paint the image's alpha in this color. This is how a CSS mask works.
+        #[serde(default)]
+        tint: Option<Rgba>,
         /// CSS filter functions applied to this image: name and amount.
         #[serde(default)]
         fl: Vec<(String, f32)>,
@@ -165,10 +211,38 @@ fn one() -> f32 {
 }
 
 impl Item {
+    /// Move the item by `(dx, dy)` and clip it to `window`.
+    pub fn shift(&mut self, dx: f32, dy: f32, window: Rect) {
+        let (rect, clip) = match self {
+            Item::Box { rect, clip, .. }
+            | Item::Text { rect, clip, .. }
+            | Item::Image { rect, clip, .. }
+            | Item::Frame { rect, clip, .. } => (rect, clip),
+        };
+        rect.x += dx;
+        rect.y += dy;
+        let moved = clip.map(|c| Rect {
+            x: c.x + dx,
+            y: c.y + dy,
+            ..c
+        });
+        *clip = Some(match moved {
+            Some(c) => c.intersect(window),
+            None => window,
+        });
+        if let Item::Image { id, .. } = self {
+            // The element lives in another document; only its address is useful.
+            id.clear();
+        }
+    }
+
     /// Bounds of the item.
     pub fn rect(&self) -> Rect {
         match self {
-            Item::Box { rect, .. } | Item::Text { rect, .. } | Item::Image { rect, .. } => *rect,
+            Item::Box { rect, .. }
+            | Item::Text { rect, .. }
+            | Item::Image { rect, .. }
+            | Item::Frame { rect, .. } => *rect,
         }
     }
 }
@@ -211,6 +285,9 @@ pub struct Scene {
     pub rev: u64,
 }
 
+/// Extra pixels around a changed item for shadows and blur.
+const SPAN_PAD: f32 = 48.0;
+
 fn white() -> Rgba {
     [255, 255, 255, 255]
 }
@@ -227,6 +304,99 @@ impl Scene {
             ));
         }
         Ok(scene)
+    }
+
+    /// The vertical span of page pixels that differ from `old`, or `None` when
+    /// the whole page must be repainted (its size or background changed).
+    ///
+    /// Items that match at the start and the end are skipped; the span covers
+    /// the items in between, padded for shadows and blur.
+    pub fn changed_span(&self, old: &Scene) -> Option<Option<(f32, f32)>> {
+        if self.width != old.width || self.height != old.height || self.bg != old.bg {
+            return None;
+        }
+        let (a, b) = (&old.items, &self.items);
+        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        if prefix == a.len() && prefix == b.len() {
+            return Some(None);
+        }
+        let suffix = a[prefix..]
+            .iter()
+            .rev()
+            .zip(b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for item in a[prefix..a.len() - suffix]
+            .iter()
+            .chain(&b[prefix..b.len() - suffix])
+        {
+            let rect = item.rect();
+            lo = lo.min(rect.y);
+            hi = hi.max(rect.y + rect.h);
+        }
+        Some(Some((lo - SPAN_PAD, hi + SPAN_PAD)))
+    }
+
+    /// Positions of frames from other sites, with their sizes in CSS pixels.
+    pub fn frames(&self) -> Vec<(usize, String, u32, u32)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                Item::Frame { rect, src, .. } => Some((
+                    index,
+                    src.clone(),
+                    rect.w.round() as u32,
+                    rect.h.round() as u32,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Replace frame items by the items of the scenes loaded for them.
+    ///
+    /// The frame's items move to the frame's place on this page, are clipped to
+    /// it, and keep their order. Their clickable regions are not carried over,
+    /// because they belong to another document. Frames without a loaded scene
+    /// are dropped.
+    pub fn embed_frames(&mut self, mut loaded: std::collections::HashMap<usize, Scene>) {
+        let mut items = Vec::with_capacity(self.items.len());
+        for (index, item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            let Item::Frame { rect, clip, .. } = item else {
+                items.push(item);
+                continue;
+            };
+            let Some(inner) = loaded.remove(&index) else {
+                continue;
+            };
+            let window = match clip {
+                Some(clip) => clip.intersect(rect),
+                None => rect,
+            };
+            items.push(Item::Box {
+                rect,
+                bg: Some(inner.bg),
+                grad: None,
+                r: 0.0,
+                bw: [0.0; 4],
+                bc: [[0; 4]; 4],
+                sh: Vec::new(),
+                ins: Vec::new(),
+                fl: Vec::new(),
+                clip: Some(window),
+            });
+            for mut inner_item in inner
+                .items
+                .into_iter()
+                .filter(|item| !matches!(item, Item::Frame { .. }))
+            {
+                inner_item.shift(rect.x, rect.y, window);
+                items.push(inner_item);
+            }
+        }
+        self.items = items;
     }
 
     /// The topmost clickable region at a page point.

@@ -35,7 +35,7 @@ pub fn scene_script() -> &'static str {
     }
     var MAX_ITEMS = 14000, MAX_TEXT = 9000;
     var sx = window.scrollX || 0, sy = window.scrollY || 0;
-    var OX = sx, OY = sy, posLayer = 0;
+    var OX = sx, OY = sy, curKey = [];
     var items = [], hits = [], textCount = 0, seq = 0;
     var cv = document.createElement("canvas"); cv.width = 1; cv.height = 1;
     var cx = cv.getContext("2d", { willReadFrequently: true });
@@ -45,6 +45,16 @@ pub fn scene_script() -> &'static str {
       var hit = colorCache[value];
       if (hit !== undefined) return hit;
       var out = null;
+      // Computed colors are almost always plain rgb()/rgba(). Reading those
+      // directly is exact; the canvas can shift values by a step when the
+      // browser color-manages it.
+      var plain = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,\/]\s*([\d.]+)(%?))?\s*\)$/.exec(value);
+      if (plain) {
+        var alpha = plain[4] === undefined ? 1 : parseFloat(plain[4]) / (plain[5] ? 100 : 1);
+        out = [Math.round(+plain[1]), Math.round(+plain[2]), Math.round(+plain[3]), Math.round(Math.max(0, Math.min(1, alpha)) * 255)];
+        colorCache[value] = out;
+        return out;
+      }
       try {
         cx.clearRect(0, 0, 1, 1);
         cx.fillStyle = "#000"; cx.fillStyle = value;
@@ -78,7 +88,7 @@ pub fn scene_script() -> &'static str {
     function push(item, z, clip) {
       if (items.length >= MAX_ITEMS) return;
       if (clip) item.clip = clip;
-      item._z = z; item._l = posLayer; item._n = seq++;
+      item._k = curKey.concat([0, seq++]);
       items.push(item);
     }
     function gradient(bgImage, o) {
@@ -96,12 +106,13 @@ pub fn scene_script() -> &'static str {
       if (!from || !to) return null;
       return { angle: angle, from: fade(from, o), to: fade(to, o) };
     }
-    function shadows(value, o) {
+    function shadows(value, o, text, inset) {
       if (!value || value === "none") return [];
       var out = [], parts = value.split(/,(?![^(]*\))/);
       for (var i = 0; i < parts.length && out.length < 4; i++) {
         var part = parts[i].trim();
-        if (/(^|\s)inset(\s|$)/.test(part)) continue;
+        if (!text && /(^|\s)inset(\s|$)/.test(part) !== !!inset) continue;
+        part = part.replace(/(^|\s)inset(\s|$)/, " ");
         var cm = /rgba?\([^)]*\)/.exec(part);
         var c = cm ? col(cm[0]) : null;
         if (!c) continue;
@@ -122,6 +133,31 @@ pub fn scene_script() -> &'static str {
         out.push([m[1], n]);
       }
       return out;
+    }
+    function lenPair(text) {
+      var parts = String(text || "").trim().split(/\s+/), out = [];
+      for (var i = 0; i < parts.length && out.length < 2; i++) {
+        var p = parts[i];
+        if (p === "auto") out.push([0, 0]);
+        else if (/%$/.test(p)) out.push([parseFloat(p), 2]);
+        else if (/px$/.test(p) || /^-?[\d.]+$/.test(p)) out.push([parseFloat(p), 1]);
+        else return null;
+      }
+      if (out.length === 1) out.push(out[0][1] === 0 ? [0, 0] : [0, 0]);
+      return out.length === 2 ? out : null;
+    }
+    function position2(text) {
+      var p = lenPair(String(text || "").replace(/\bauto\b/g, "0px"));
+      if (!p) return null;
+      return [[p[0][0], p[0][1] === 2], [p[1][0], p[1][1] === 2]];
+    }
+    function repeatOf(v) {
+      if (!v) return "no-repeat";
+      v = v.split(",")[0].trim();
+      if (v === "repeat" || v === "repeat repeat") return "repeat";
+      if (v === "repeat-x" || v === "repeat no-repeat") return "repeat-x";
+      if (v === "repeat-y" || v === "no-repeat repeat") return "repeat-y";
+      return "no-repeat";
     }
     function urlOf(bgImage) {
       var m = /url\((['"]?)(.*?)\1\)/.exec(bgImage || "");
@@ -160,6 +196,7 @@ pub fn scene_script() -> &'static str {
       var deco = cs.textDecorationLine || "";
       var decoCode = deco.indexOf("underline") >= 0 ? 1 : (deco.indexOf("line-through") >= 0 ? 2 : 0);
       var preserve = /^(pre|pre-wrap|break-spaces)$/.test(cs.whiteSpace);
+      var tsh = shadows(cs.textShadow, o, true);
       var re = /\S+/g, m, run = null, range = document.createRange();
       function flush() {
         if (run && textCount < MAX_TEXT) {
@@ -168,7 +205,7 @@ pub fn scene_script() -> &'static str {
                  fw: parseInt(cs.fontWeight, 10) || (cs.fontWeight === "bold" ? 700 : 400),
                  it: cs.fontStyle === "italic" || cs.fontStyle === "oblique",
                  ff: cs.fontFamily, c: color, deco: decoCode,
-                 ls: cs.letterSpacing === "normal" ? 0 : px(cs.letterSpacing) }, z, clip);
+                 ls: cs.letterSpacing === "normal" ? 0 : px(cs.letterSpacing), sh: tsh }, z, clip);
         }
         run = null;
       }
@@ -233,15 +270,23 @@ pub fn scene_script() -> &'static str {
       }
     }
     function walk(el, clip, o, z) {
-      var prev = posLayer;
+      var prev = curKey;
       walkEl(el, clip, o, z);
-      posLayer = prev;
+      curKey = prev;
     }
     var frameDepth = 0;
     function walkFrame(el, rect, clip, o, z) {
       var doc = null;
       try { doc = el.contentDocument; } catch (e) {}
-      if (!doc || !doc.body || frameDepth >= 3) return;
+      if (!doc || !doc.body) {
+        // A different site: Rover asks the browser for that frame's own layout.
+        var fsrc = el.src || "";
+        if (/^https?:/i.test(fsrc) && rect.w >= 80 && rect.h >= 40 && frameDepth === 0) {
+          push({ t: "frame", x: rect.x, y: rect.y, w: rect.w, h: rect.h, src: fsrc }, z, clip);
+        }
+        return;
+      }
+      if (frameDepth >= 3) return;
       var cs = getComputedStyle(el);
       var bl = px(cs.borderLeftWidth), bt = px(cs.borderTopWidth);
       var view = { x: rect.x + bl, y: rect.y + bt, w: Math.max(0, rect.w - bl - px(cs.borderRightWidth)), h: Math.max(0, rect.h - bt - px(cs.borderBottomWidth)) };
@@ -268,9 +313,30 @@ pub fn scene_script() -> &'static str {
       if (cs.position !== "static" && cs.zIndex !== "auto") ez = parseInt(cs.zIndex, 10) || 0;
       if (cs.position === "fixed" && cs.zIndex === "auto") ez = Math.max(ez, 1);
       var hasBox = rect.w > 0 && rect.h > 0;
-      if (cs.position !== "static" || (cs.transform && cs.transform !== "none")) posLayer = Math.max(posLayer, 1);
-      var masked = (cs.maskImage && cs.maskImage !== "none") || (cs.webkitMaskImage && cs.webkitMaskImage !== "none");
-      if (visible && hasBox && !masked) {
+      var positioned = cs.position !== "static";
+      var zi = cs.zIndex === "auto" ? null : (parseInt(cs.zIndex, 10) || 0);
+      var flexItem = el.parentElement && /flex|grid/.test((el.ownerDocument.defaultView || window).getComputedStyle(el.parentElement).display);
+      var creates = positioned || (flexItem && zi !== null) || eo < 1 || (cs.transform && cs.transform !== "none") ||
+        (cs.filter && cs.filter !== "none") || cs.isolation === "isolate" || (cs.mixBlendMode && cs.mixBlendMode !== "normal");
+      if (creates) {
+        var cz = ((positioned || flexItem) && zi !== null && zi !== 0) ? zi : 0.5;
+        curKey = curKey.concat([cz, seq++]);
+      }
+      var maskValue = (cs.webkitMaskImage && cs.webkitMaskImage !== "none") ? cs.webkitMaskImage : (cs.maskImage || "none");
+      var maskUrl = urlOf(maskValue);
+      if (visible && hasBox && maskUrl && /^(DIV|SPAN|I|A|BUTTON|LI|EM|B|SVG|svg)$/.test(tag)) {
+        var tint = fade(col(cs.backgroundColor), eo);
+        if (!tint || tint[3] === 0) tint = fade(col(cs.color), eo);
+        if (tint && tint[3] > 0) {
+          el.setAttribute("data-rover-bg", maskUrl);
+          var msize = cs.webkitMaskSize || cs.maskSize || "auto";
+          var mpos = cs.webkitMaskPosition || cs.maskPosition || "50% 50%";
+          push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: maskUrl,
+                 fit: msize === "cover" ? "cover" : (msize === "contain" ? "contain" : (msize === "auto" || msize === "auto auto" ? "none" : "fill")),
+                 pos: position2(mpos), tint: tint, o: 1 }, ez, clip);
+        }
+        registerHit(el, rect, ez);
+      } else if (visible && hasBox) {
         var bg = fade(col(cs.backgroundColor), eo);
         var bgImage = cs.backgroundImage;
         var grad = bgImage && bgImage !== "none" ? gradient(bgImage, eo) : null;
@@ -281,17 +347,19 @@ pub fn scene_script() -> &'static str {
         for (var j = 0; j < 4; j++) if (!bc[j]) bc[j] = [0, 0, 0, 0];
         var hasBorder = bw[0] + bw[1] + bw[2] + bw[3] > 0;
         var radius = Math.max(px(cs.borderTopLeftRadius), px(cs.borderTopRightRadius));
-        var sh = shadows(cs.boxShadow, eo), fl = filters(cs.filter);
-        if ((bg && bg[3] > 0) || grad || hasBorder || sh.length) {
+        var sh = shadows(cs.boxShadow, eo), ins = shadows(cs.boxShadow, eo, false, true), fl = filters(cs.filter);
+        if ((bg && bg[3] > 0) || grad || hasBorder || sh.length || ins.length) {
           push({ t: "box", x: rect.x, y: rect.y, w: rect.w, h: rect.h, bg: bg && bg[3] > 0 ? bg : null,
-                 grad: grad, r: radius, bw: bw, bc: bc, sh: sh, fl: fl }, ez, clip);
+                 grad: grad, r: radius, bw: bw, bc: bc, sh: sh, ins: ins, fl: fl }, ez, clip);
         }
         var bgUrl = urlOf(bgImage);
         if (bgUrl && tag !== "IMG") {
           el.setAttribute("data-rover-bg", bgUrl);
-          var size = cs.backgroundSize;
+          var size = cs.backgroundSize.split(",")[0].trim();
+          var explicit = !/^(auto|auto auto|cover|contain)$/.test(size) ? lenPair(size) : null;
           push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: bgUrl,
-                 fit: size === "cover" ? "cover" : (size === "contain" ? "contain" : (size === "auto" || size === "auto auto" ? "none" : "fill")),
+                 fit: size === "cover" ? "cover" : (size === "contain" ? "contain" : (explicit ? "size" : "none")),
+                 sz: explicit, pos: position2(cs.backgroundPosition.split(",")[0]), rep: repeatOf(cs.backgroundRepeat),
                  r: radius, o: eo, fl: fl }, ez, clip);
         }
         if (tag === "IMG") {
@@ -310,7 +378,7 @@ pub fn scene_script() -> &'static str {
             var fit = cs.objectFit;
             push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: id, src: src,
                    fit: fit === "cover" ? "cover" : (fit === "contain" || fit === "scale-down" ? "contain" : (fit === "none" ? "none" : "fill")),
-                   r: radius, o: eo, fl: fl }, ez, clip);
+                   pos: position2(cs.objectPosition), r: radius, o: eo, fl: fl }, ez, clip);
           }
         } else if (tag === "svg" || tag === "SVG") {
           var sid = ensureId(el);
@@ -360,8 +428,12 @@ pub fn scene_script() -> &'static str {
     if (!bgEl || bgEl[3] === 0) bgEl = document.body ? col(getComputedStyle(document.body).backgroundColor) : null;
     if (!bgEl || bgEl[3] === 0) bgEl = [255, 255, 255, 255];
     if (document.body) walk(document.body, null, 1, 0);
-    items.sort(function(a, b) { return a._z !== b._z ? a._z - b._z : (a._l !== b._l ? a._l - b._l : a._n - b._n); });
-    for (var q = 0; q < items.length; q++) { delete items[q]._z; delete items[q]._l; delete items[q]._n; }
+    items.sort(function(a, b) {
+      var ka = a._k, kb = b._k, n = Math.min(ka.length, kb.length);
+      for (var i = 0; i < n; i++) if (ka[i] !== kb[i]) return ka[i] - kb[i];
+      return ka.length - kb.length;
+    });
+    for (var q = 0; q < items.length; q++) delete items[q]._k;
     var width = Math.max(1, window.innerWidth || root.clientWidth || 1);
     var height = Math.max(root.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0);
     return JSON.stringify({ width: width, height: height, bg: bgEl, rev: window.__roverRev || 0, items: items, hits: hits });

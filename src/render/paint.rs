@@ -3,7 +3,7 @@
 //! The scene becomes an SVG document that `resvg` draws, using fonts installed
 //! on this computer. Only the band of the page near the viewport is painted.
 
-use super::scene::{Gradient, Item, Rect, Rgba, Scene};
+use super::scene::{Gradient, Item, Rect, Rgba, Scene, Shadow};
 use base64::Engine;
 use image::{DynamicImage, RgbaImage};
 use resvg::usvg;
@@ -118,7 +118,7 @@ pub fn paint_band(request: &BandRequest) -> Result<Band, String> {
     }
     let pixel_w = (scene.width * scale).ceil().max(1.0) as u32;
     let pixel_h = (height * scale).ceil().max(1.0) as u32;
-    let svg = build_svg(scene, &request.images, top, height, scale);
+    let svg = build_svg(scene, &request.images, top, height);
     let tree = usvg::Tree::from_str(&svg, options())
         .map_err(|err| format!("the page could not be painted: {err}"))?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixel_w, pixel_h)
@@ -138,12 +138,43 @@ pub fn paint_band(request: &BandRequest) -> Result<Band, String> {
     })
 }
 
+/// Repaint only the rows of `band` that cover `span` (CSS pixels on the page)
+/// and keep the rest of its pixels.
+pub fn patch_band(
+    band: &Band,
+    scene: &Arc<Scene>,
+    images: HashMap<String, Arc<DynamicImage>>,
+    span: (f32, f32),
+) -> Result<Band, String> {
+    let rows = band.image.height();
+    let per_css = rows as f32 / band.height.max(1.0);
+    let first = (((span.0 - band.top) * per_css).floor() - 2.0).clamp(0.0, rows as f32) as u32;
+    let last = (((span.1 - band.top) * per_css).ceil() + 2.0).clamp(0.0, rows as f32) as u32;
+    if last <= first {
+        return Ok(band.clone());
+    }
+    let strip = paint_band(&BandRequest {
+        scene: scene.clone(),
+        images,
+        top: band.top + first as f32 / per_css,
+        height: (last - first) as f32 / per_css,
+        scale: band.scale,
+    })?;
+    let mut pixels = band.image.to_rgba8();
+    image::imageops::replace(&mut pixels, &strip.image.to_rgba8(), 0, i64::from(first));
+    Ok(Band {
+        top: band.top,
+        height: band.height,
+        scale: band.scale,
+        image: Arc::new(DynamicImage::ImageRgba8(pixels)),
+    })
+}
+
 fn build_svg(
     scene: &Scene,
     images: &HashMap<String, Arc<DynamicImage>>,
     top: f32,
     height: f32,
-    scale: f32,
 ) -> String {
     let bottom = top + height;
     let mut defs = String::new();
@@ -164,10 +195,14 @@ fn build_svg(
             continue;
         }
         let clip = match item {
-            Item::Box { clip, .. } | Item::Text { clip, .. } | Item::Image { clip, .. } => *clip,
+            Item::Box { clip, .. }
+            | Item::Text { clip, .. }
+            | Item::Image { clip, .. }
+            | Item::Frame { clip, .. } => *clip,
         };
         let open = clip_open(clip, &mut clips, &mut defs, &mut body);
         match item {
+            Item::Frame { .. } => {}
             Item::Box {
                 rect,
                 bg,
@@ -176,6 +211,7 @@ fn build_svg(
                 bw,
                 bc,
                 sh,
+                ins,
                 fl,
                 ..
             } => {
@@ -192,6 +228,7 @@ fn build_svg(
                     *bw,
                     *bc,
                 );
+                paint_inset(&mut body, &mut defs, &mut filters, *rect, *r, *bw, ins);
                 if filtered {
                     body.push_str("</g>");
                 }
@@ -206,8 +243,27 @@ fn build_svg(
                 c,
                 deco,
                 ls,
+                sh,
                 ..
-            } => paint_text(&mut body, *rect, s, *fs, *fw, *it, ff, *c, *deco, *ls),
+            } => {
+                paint_text(
+                    &mut body,
+                    &mut defs,
+                    &mut filters,
+                    &TextPaint {
+                        rect: *rect,
+                        text: s,
+                        size: *fs,
+                        weight: *fw,
+                        italic: *it,
+                        family: ff,
+                        color: *c,
+                        deco: *deco,
+                        spacing: *ls,
+                        shadows: sh,
+                    },
+                );
+            }
             Item::Image {
                 rect,
                 src,
@@ -215,12 +271,30 @@ fn build_svg(
                 r,
                 o,
                 fl,
+                pos,
+                sz,
+                rep,
+                tint,
                 ..
             } => {
                 if let Some(image) = images.get(src) {
                     let filtered = filter_open(fl, &mut defs, &mut body, &mut filters);
                     paint_image(
-                        &mut body, &mut defs, &mut clips, *rect, image, fit, *r, *o, scale,
+                        &mut body,
+                        &mut defs,
+                        &mut filters,
+                        &ImagePaint {
+                            rect: *rect,
+                            src,
+                            image,
+                            fit,
+                            radius: *r,
+                            opacity: *o,
+                            pos: *pos,
+                            size: *sz,
+                            repeat: rep,
+                            tint: *tint,
+                        },
                     );
                     if filtered {
                         body.push_str("</g>");
@@ -463,117 +537,339 @@ fn paint_box(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_text(
-    body: &mut String,
+struct TextPaint<'a> {
     rect: Rect,
-    text: &str,
+    text: &'a str,
     size: f32,
     weight: u32,
     italic: bool,
-    family: &str,
+    family: &'a str,
     color: Rgba,
     deco: u8,
     spacing: f32,
-) {
-    let size = size.clamp(1.0, 400.0);
+    shadows: &'a [Shadow],
+}
+
+/// A blur filter over a region, returned as an attribute for the element.
+fn blur_attr(
+    defs: &mut String,
+    counter: &mut usize,
+    region: (f32, f32, f32, f32),
+    deviation: f32,
+) -> String {
+    if deviation <= 0.3 {
+        return String::new();
+    }
+    let id = *counter;
+    *counter += 1;
+    let pad = deviation * 3.0;
+    let _ = write!(
+        defs,
+        r#"<filter id="f{id}" filterUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}"><feGaussianBlur stdDeviation="{deviation}"/></filter>"#,
+        region.0 - pad,
+        region.1 - pad,
+        region.2 + pad * 2.0,
+        region.3 + pad * 2.0
+    );
+    format!(r#" filter="url(#f{id})""#)
+}
+
+fn paint_text(body: &mut String, defs: &mut String, counter: &mut usize, t: &TextPaint) {
+    let size = t.size.clamp(1.0, 400.0);
+    let rect = t.rect;
     let baseline = rect.y + rect.h / 2.0 + size * 0.32;
-    let decoration = match deco {
+    let decoration = match t.deco {
         1 => r#" text-decoration="underline""#,
         2 => r#" text-decoration="line-through""#,
         _ => "",
     };
-    let _ = write!(
-        body,
-        r#"<text x="{}" y="{baseline}" font-size="{size}" font-weight="{}" font-family="{}"{}{decoration} fill="{}"{}{} xml:space="preserve">{}</text>"#,
-        rect.x,
-        weight.clamp(100, 900),
-        family_attr(family),
-        if italic {
+    let style = format!(
+        r#" font-size="{size}" font-weight="{}" font-family="{}"{}"#,
+        t.weight.clamp(100, 900),
+        family_attr(t.family),
+        if t.italic {
             r#" font-style="italic""#
         } else {
             ""
         },
-        hex(color),
-        opacity_attr("fill-opacity", color[3]),
-        if spacing.abs() > 0.01 {
-            format!(r#" letter-spacing="{spacing}""#)
-        } else {
-            String::new()
-        },
-        escape(text),
+    );
+    // The browser measured this run. Fitting the painted text to that width
+    // keeps lines and links where the layout put them even when the font here
+    // is not the page's font.
+    let length = if rect.w >= 1.0 && t.text.chars().count() > 1 {
+        format!(r#" textLength="{}" lengthAdjust="spacing""#, rect.w)
+    } else if t.spacing.abs() > 0.01 {
+        format!(r#" letter-spacing="{}""#, t.spacing)
+    } else {
+        String::new()
+    };
+    let text = escape(t.text);
+    for shadow in t.shadows.iter().rev().take(3) {
+        if shadow.c[3] == 0 {
+            continue;
+        }
+        let (x, y) = (rect.x + shadow.dx, baseline + shadow.dy);
+        let filter = blur_attr(
+            defs,
+            counter,
+            (x, y - size, rect.w, size * 1.4),
+            shadow.b / 2.0,
+        );
+        let _ = write!(
+            body,
+            r#"<text x="{x}" y="{y}"{style}{length} fill="{}"{}{filter} xml:space="preserve">{text}</text>"#,
+            hex(shadow.c),
+            opacity_attr("fill-opacity", shadow.c[3]),
+        );
+    }
+    let _ = write!(
+        body,
+        r#"<text x="{}" y="{baseline}"{style}{length}{decoration} fill="{}"{} xml:space="preserve">{text}</text>"#,
+        rect.x,
+        hex(t.color),
+        opacity_attr("fill-opacity", t.color[3]),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_image(
-    body: &mut String,
-    defs: &mut String,
-    clips: &mut HashMap<[i32; 4], usize>,
+struct ImagePaint<'a> {
     rect: Rect,
-    image: &DynamicImage,
-    fit: &str,
+    src: &'a str,
+    image: &'a Arc<DynamicImage>,
+    fit: &'a str,
     radius: f32,
     opacity: f32,
-    scale: f32,
-) {
-    let target_w = (rect.w * scale).ceil().clamp(1.0, 2400.0) as u32;
-    let target_h = (rect.h * scale).ceil().clamp(1.0, 2400.0) as u32;
-    let (iw, ih) = (image.width().max(1), image.height().max(1));
-    let (draw_w, draw_h) = match fit {
+    pos: Option<[(f32, bool); 2]>,
+    size: Option<[(f32, u8); 2]>,
+    repeat: &'a str,
+    tint: Option<Rgba>,
+}
+
+/// Where an image sits inside its box, in CSS pixels: x, y, width, height.
+fn image_frame(
+    rect: Rect,
+    (iw, ih): (f32, f32),
+    fit: &str,
+    pos: Option<[(f32, bool); 2]>,
+    size: Option<[(f32, u8); 2]>,
+) -> (f32, f32, f32, f32) {
+    let (w, h) = match fit {
         "cover" => {
-            let k = (target_w as f32 / iw as f32).max(target_h as f32 / ih as f32);
-            (iw as f32 * k, ih as f32 * k)
+            let k = (rect.w / iw).max(rect.h / ih);
+            (iw * k, ih * k)
         }
         "contain" => {
-            let k = (target_w as f32 / iw as f32).min(target_h as f32 / ih as f32);
-            (iw as f32 * k, ih as f32 * k)
+            let k = (rect.w / iw).min(rect.h / ih);
+            (iw * k, ih * k)
         }
-        "none" => (iw as f32 * scale, ih as f32 * scale),
-        _ => (target_w as f32, target_h as f32),
+        "size" => {
+            let axis = |value: (f32, u8), span: f32| match value.1 {
+                1 => Some(value.0),
+                2 => Some(span * value.0 / 100.0),
+                _ => None,
+            };
+            let [a, b] = size.unwrap_or([(0.0, 0), (0.0, 0)]);
+            match (axis(a, rect.w), axis(b, rect.h)) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, w * ih / iw),
+                (None, Some(h)) => (h * iw / ih, h),
+                (None, None) => (iw, ih),
+            }
+        }
+        "none" => (iw, ih),
+        _ => (rect.w, rect.h),
     };
-    let draw_w = draw_w.round().clamp(1.0, 4000.0) as u32;
-    let draw_h = draw_h.round().clamp(1.0, 4000.0) as u32;
-    let resized = if (draw_w, draw_h) == (iw, ih) {
-        image.clone()
-    } else {
-        image.resize_exact(draw_w, draw_h, image::imageops::FilterType::Triangle)
+    let [px, py] = pos.unwrap_or([(50.0, true), (50.0, true)]);
+    let offset = |(value, percent): (f32, bool), free: f32| {
+        if percent { free * value / 100.0 } else { value }
     };
+    (
+        rect.x + offset(px, rect.w - w),
+        rect.y + offset(py, rect.h - h),
+        w,
+        h,
+    )
+}
+
+type EncodedCache = std::sync::Mutex<(
+    Vec<String>,
+    HashMap<String, (Arc<DynamicImage>, Arc<String>)>,
+)>;
+
+/// A PNG data URL for a bitmap. Encoding is the slow part of painting images,
+/// so the result is kept for as long as the bitmap stays in use.
+fn data_url(src: &str, image: &Arc<DynamicImage>) -> Option<Arc<String>> {
+    static CACHE: OnceLock<EncodedCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(guard) = cache.lock() {
+        if let Some((held, url)) = guard.1.get(src) {
+            if Arc::ptr_eq(held, image) {
+                return Some(url.clone());
+            }
+        }
+    }
     let mut png = Vec::new();
-    if resized
-        .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
-        .is_err()
-    {
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    image.write_with_encoder(encoder).ok()?;
+    let url = Arc::new(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    ));
+    if let Ok(mut guard) = cache.lock() {
+        let (order, map) = &mut *guard;
+        if map
+            .insert(src.to_string(), (image.clone(), url.clone()))
+            .is_none()
+        {
+            order.push(src.to_string());
+        }
+        while order.len() > 48 {
+            let old = order.remove(0);
+            map.remove(&old);
+        }
+    }
+    Some(url)
+}
+
+fn paint_image(body: &mut String, defs: &mut String, counter: &mut usize, p: &ImagePaint) {
+    let rect = p.rect;
+    let (iw, ih) = (
+        p.image.width().max(1) as f32,
+        p.image.height().max(1) as f32,
+    );
+    let (x, y, w, h) = image_frame(rect, (iw, ih), p.fit, p.pos, p.size);
+    if w < 0.5 || h < 0.5 {
         return;
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(png);
-    let w = draw_w as f32 / scale;
-    let h = draw_h as f32 / scale;
-    let x = rect.x + (rect.w - w) / 2.0;
-    let y = rect.y + (rect.h - h) / 2.0;
-    let key = [
-        rect.x.round() as i32,
-        rect.y.round() as i32,
-        rect.w.round() as i32,
-        rect.h.round() as i32,
-    ];
-    let next = clips.len() + 100_000;
-    let id = *clips.entry(key).or_insert_with(|| {
+    let Some(url) = data_url(p.src, p.image) else {
+        return;
+    };
+    let id = *counter;
+    *counter += 1;
+    let radius = p.radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    let _ = write!(
+        defs,
+        r#"<clipPath id="i{id}"><rect x="{}" y="{}" width="{}" height="{}" rx="{radius}"/></clipPath>"#,
+        rect.x, rect.y, rect.w, rect.h
+    );
+    let mut open = String::new();
+    if let Some(color) = p.tint {
         let _ = write!(
             defs,
-            r#"<clipPath id="c{next}"><rect x="{}" y="{}" width="{}" height="{}" rx="{}"/></clipPath>"#,
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0)
+            r#"<filter id="t{id}" color-interpolation-filters="sRGB"><feFlood flood-color="{}" flood-opacity="{}" result="c"/><feComposite in="c" in2="SourceAlpha" operator="in"/></filter>"#,
+            hex(color),
+            f32::from(color[3]) / 255.0
         );
-        next
-    });
-    let _ = write!(
-        body,
-        r#"<g clip-path="url(#c{id})"><image x="{x}" y="{y}" width="{w}" height="{h}" opacity="{opacity}" preserveAspectRatio="none" xlink:href="data:image/png;base64,{data}"/></g>"#
+        let _ = write!(open, r#"<g filter="url(#t{id})">"#);
+    }
+    let _ = write!(body, r#"<g clip-path="url(#i{id})">{open}"#);
+    let image = format!(
+        r#"<image width="{w}" height="{h}" opacity="{}" preserveAspectRatio="none" xlink:href="{url}"/>"#,
+        p.opacity
     );
+    let tiled = matches!(p.repeat, "repeat" | "repeat-x" | "repeat-y");
+    if tiled {
+        let _ = write!(
+            defs,
+            r#"<pattern id="p{id}" patternUnits="userSpaceOnUse" x="{x}" y="{y}" width="{w}" height="{h}">{image}</pattern>"#
+        );
+        let (rx, ry, rw, rh) = match p.repeat {
+            "repeat-x" => (rect.x, y, rect.w, h),
+            "repeat-y" => (x, rect.y, w, rect.h),
+            _ => (rect.x, rect.y, rect.w, rect.h),
+        };
+        let _ = write!(
+            body,
+            r#"<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" fill="url(#p{id})"/>"#
+        );
+    } else {
+        let _ = write!(body, r#"<g transform="translate({x} {y})">{image}</g>"#);
+    }
+    if p.tint.is_some() {
+        body.push_str("</g>");
+    }
+    body.push_str("</g>");
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> String {
+    let r = r.clamp(0.0, w.min(h) / 2.0);
+    format!(
+        "M{} {y}H{}A{r} {r} 0 0 1 {} {}V{}A{r} {r} 0 0 1 {} {}H{}A{r} {r} 0 0 1 {x} {}V{}A{r} {r} 0 0 1 {} {y}Z",
+        x + r,
+        x + w - r,
+        x + w,
+        y + r,
+        y + h - r,
+        x + w - r,
+        y + h,
+        x + r,
+        y + h - r,
+        y + r,
+        x + r,
+    )
+}
+
+/// Paint inset box shadows inside the padding box.
+fn paint_inset(
+    body: &mut String,
+    defs: &mut String,
+    counter: &mut usize,
+    rect: Rect,
+    radius: f32,
+    bw: [f32; 4],
+    shadows: &[Shadow],
+) {
+    if shadows.is_empty() {
+        return;
+    }
+    let (x, y) = (rect.x + bw[3], rect.y + bw[0]);
+    let (w, h) = (rect.w - bw[1] - bw[3], rect.h - bw[0] - bw[2]);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let inner_radius = (radius - bw[0].max(bw[3])).max(0.0);
+    let id = *counter;
+    *counter += 1;
+    let _ = write!(
+        defs,
+        r#"<clipPath id="n{id}"><path d="{}"/></clipPath>"#,
+        rounded_rect_path(x, y, w, h, inner_radius)
+    );
+    let _ = write!(body, r#"<g clip-path="url(#n{id})">"#);
+    for shadow in shadows.iter().rev().take(3) {
+        if shadow.c[3] == 0 {
+            continue;
+        }
+        let blur = (shadow.b / 2.0).clamp(0.0, 80.0);
+        let (hx, hy) = (x + shadow.dx + shadow.s, y + shadow.dy + shadow.s);
+        let (hw, hh) = ((w - shadow.s * 2.0).max(0.0), (h - shadow.s * 2.0).max(0.0));
+        let reach = blur * 3.0 + shadow.dx.abs().max(shadow.dy.abs()) + shadow.s.abs() + 8.0;
+        let outer = format!(
+            "M{} {}h{}v{}h{}Z",
+            x - reach,
+            y - reach,
+            w + reach * 2.0,
+            h + reach * 2.0,
+            -(w + reach * 2.0)
+        );
+        let filter = blur_attr(
+            defs,
+            counter,
+            (x - reach, y - reach, w + reach * 2.0, h + reach * 2.0),
+            blur,
+        );
+        let _ = write!(
+            body,
+            r#"<path fill-rule="evenodd" d="{outer}{}" fill="{}"{}{filter}/>"#,
+            rounded_rect_path(hx, hy, hw, hh, (inner_radius - shadow.s).max(0.0)),
+            hex(shadow.c),
+            opacity_attr("fill-opacity", shadow.c[3]),
+        );
+    }
+    body.push_str("</g>");
 }
 
 fn hex(color: Rgba) -> String {
@@ -694,5 +990,190 @@ mod tests {
         );
         let p = inverted.get_pixel(30, 30).0;
         assert!(p[0] < 40 && p[1] > 200, "{p:?}");
+    }
+
+    fn dark_extent(image: &image::RgbaImage) -> Option<(u32, u32)> {
+        let mut found: Option<(u32, u32)> = None;
+        for (x, _, pixel) in image.enumerate_pixels() {
+            if pixel.0[0] < 128 {
+                found = Some(found.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn text_is_fitted_to_the_width_the_browser_measured() {
+        let image = paint(
+            r#"{"width":400,"height":40,"bg":[255,255,255,255],"items":[
+              {"t":"text","x":10,"y":5,"w":300,"h":30,"s":"Hello","fs":20,"c":[0,0,0,255]}]}"#,
+            400.0,
+            40.0,
+        );
+        let (lo, hi) = dark_extent(&image).unwrap();
+        assert!((8..=20).contains(&lo), "starts at the run origin: {lo}");
+        assert!((290..=312).contains(&hi), "ends at the run width: {hi}");
+    }
+
+    #[test]
+    fn text_shadow_paints_offset_pixels() {
+        let image = paint(
+            r#"{"width":200,"height":60,"bg":[255,255,255,255],"items":[
+              {"t":"text","x":10,"y":10,"w":100,"h":30,"s":"MMMM","fs":24,"fw":700,"c":[255,255,255,255],
+               "sh":[{"dx":6,"dy":4,"b":0,"c":[0,0,0,255]}]}]}"#,
+            200.0,
+            60.0,
+        );
+        assert!(
+            dark_extent(&image).is_some(),
+            "shadow text is visible behind white text"
+        );
+    }
+
+    #[test]
+    fn inset_shadow_darkens_inside_edges_only() {
+        let image = paint(
+            r#"{"width":120,"height":120,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":20,"y":20,"w":80,"h":80,"bg":[255,255,255,255],
+               "ins":[{"dx":0,"dy":0,"b":16,"s":0,"c":[0,0,0,255]}]}]}"#,
+            120.0,
+            120.0,
+        );
+        let edge = image.get_pixel(22, 60).0[0];
+        let middle = image.get_pixel(60, 60).0[0];
+        assert!(edge < 200, "edge inside the box is shaded: {edge}");
+        assert!(middle > 235, "middle stays light: {middle}");
+        assert_eq!(image.get_pixel(5, 60).0[0], 255, "nothing outside the box");
+    }
+
+    #[test]
+    fn image_frame_follows_position_size_and_fit() {
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 100.0,
+            h: 50.0,
+        };
+        let centred = image_frame(rect, (20.0, 20.0), "none", None, None);
+        assert_eq!(centred, (50.0, 35.0, 20.0, 20.0));
+        let sprite = image_frame(
+            rect,
+            (200.0, 20.0),
+            "none",
+            Some([(-30.0, false), (0.0, false)]),
+            None,
+        );
+        assert_eq!((sprite.0, sprite.1), (-20.0, 20.0));
+        let cover = image_frame(
+            rect,
+            (100.0, 100.0),
+            "cover",
+            Some([(0.0, true), (0.0, true)]),
+            None,
+        );
+        assert_eq!(
+            (cover.0, cover.1, cover.2, cover.3),
+            (10.0, 20.0, 100.0, 100.0)
+        );
+        let sized = image_frame(
+            rect,
+            (40.0, 20.0),
+            "size",
+            None,
+            Some([(50.0, 2), (0.0, 0)]),
+        );
+        assert_eq!((sized.2, sized.3), (50.0, 25.0));
+    }
+
+    fn solid(width: u32, height: u32, color: [u8; 4]) -> Arc<DynamicImage> {
+        Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba(color),
+        )))
+    }
+
+    fn paint_with_image(json: &str, src: &str, bitmap: Arc<DynamicImage>) -> image::RgbaImage {
+        let scene = Scene::parse(json).unwrap();
+        let mut images = HashMap::new();
+        images.insert(src.to_string(), bitmap);
+        paint_band(&BandRequest {
+            scene: Arc::new(scene),
+            images,
+            top: 0.0,
+            height: 100.0,
+            scale: 1.0,
+        })
+        .unwrap()
+        .image
+        .to_rgba8()
+    }
+
+    #[test]
+    fn repeated_background_tiles_fill_the_box() {
+        let image = paint_with_image(
+            r#"{"width":100,"height":100,"bg":[255,255,255,255],"items":[
+              {"t":"img","x":0,"y":0,"w":100,"h":100,"src":"a","fit":"none","rep":"repeat","pos":[[0,false],[0,false]]}]}"#,
+            "a",
+            solid(10, 10, [0, 0, 255, 255]),
+        );
+        assert_eq!(image.get_pixel(85, 85).0, [0, 0, 255, 255]);
+        let single = paint_with_image(
+            r#"{"width":100,"height":100,"bg":[255,255,255,255],"items":[
+              {"t":"img","x":0,"y":0,"w":100,"h":100,"src":"a","fit":"none","rep":"no-repeat","pos":[[0,false],[0,false]]}]}"#,
+            "a",
+            solid(10, 10, [0, 0, 255, 255]),
+        );
+        assert_eq!(single.get_pixel(85, 85).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_mask_image_is_painted_in_the_tint_color() {
+        let image = paint_with_image(
+            r#"{"width":100,"height":100,"bg":[255,255,255,255],"items":[
+              {"t":"img","x":20,"y":20,"w":40,"h":40,"src":"m","fit":"fill","tint":[200,0,0,255]}]}"#,
+            "m",
+            solid(8, 8, [0, 0, 0, 255]),
+        );
+        let p = image.get_pixel(40, 40).0;
+        assert!(p[0] > 180 && p[1] < 40 && p[2] < 40, "{p:?}");
+    }
+
+    #[test]
+    fn patching_a_span_matches_a_full_repaint() {
+        let before = r#"{"width":200,"height":400,"bg":[255,255,255,255],"items":[
+          {"t":"box","x":0,"y":0,"w":200,"h":100,"bg":[10,20,30,255]},
+          {"t":"box","x":20,"y":300,"w":100,"h":40,"bg":[200,0,0,255]}]}"#;
+        let after = before.replace("[200,0,0,255]", "[0,160,0,255]");
+        let old = Arc::new(Scene::parse(before).unwrap());
+        let new = Arc::new(Scene::parse(&after).unwrap());
+        let span = new.changed_span(&old).unwrap().expect("a span");
+        assert!(span.0 > 200.0 && span.1 < 400.0, "{span:?}");
+        let request = |scene: &Arc<Scene>| BandRequest {
+            scene: scene.clone(),
+            images: HashMap::new(),
+            top: 0.0,
+            height: 400.0,
+            scale: 1.5,
+        };
+        let band = paint_band(&request(&old)).unwrap();
+        let patched = patch_band(&band, &new, HashMap::new(), span).unwrap();
+        let full = paint_band(&request(&new)).unwrap();
+        assert_eq!(
+            patched.image.to_rgba8().as_raw(),
+            full.image.to_rgba8().as_raw()
+        );
+        assert_ne!(
+            patched.image.to_rgba8().as_raw(),
+            band.image.to_rgba8().as_raw()
+        );
+    }
+
+    #[test]
+    fn a_resized_page_needs_a_full_repaint() {
+        let a = Scene::parse(r#"{"width":200,"height":400,"items":[]}"#).unwrap();
+        let b = Scene::parse(r#"{"width":200,"height":500,"items":[]}"#).unwrap();
+        assert!(b.changed_span(&a).is_none());
+        assert_eq!(a.changed_span(&a), Some(None));
     }
 }

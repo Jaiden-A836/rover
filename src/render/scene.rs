@@ -480,6 +480,19 @@ impl Scene {
             .map(|(index, _)| index)
     }
 
+    /// A copy without text runs, for drawing where terminal characters carry the text.
+    pub fn without_text(&self) -> Scene {
+        Scene {
+            items: self
+                .items
+                .iter()
+                .filter(|item| !matches!(item, Item::Text { .. }))
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+
     /// The hit at a point, or else the closest one within `slack` pixels.
     ///
     /// A terminal cell is far larger than a line of small text, so a click a

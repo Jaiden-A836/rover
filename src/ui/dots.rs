@@ -5,11 +5,12 @@
 //! distinct. Smooth cells (photos, gradients, flat fills) use an upper half
 //! block so colour stays continuous.
 
+use crate::render::scene::{Item, Scene};
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgb, RgbImage};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 
 /// Samples across and down in one cell.
 pub const SAMPLES: (u32, u32) = (2, 4);
@@ -73,6 +74,110 @@ impl Grid {
                 cell.set_bg(rgb(glyph.bg));
             }
         }
+    }
+}
+
+/// Write the page's text runs into `buffer` as terminal characters.
+///
+/// Pixels cannot carry small letters in a terminal, but a cell can hold a real
+/// character in the terminal's own font. The page is laid out so one cell is
+/// about one letter, and each run is placed at the cell under its first letter.
+pub fn overlay_text(buffer: &mut Buffer, area: Rect, scene: &Scene, view_y: f32, vw: f32, vh: f32) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let cw = vw / f32::from(area.width);
+    let ch = vh / f32::from(area.height);
+    let visible = |rect: &crate::render::scene::Rect| rect.touches_span(view_y, view_y + vh);
+    let items: Vec<&Item> = scene
+        .items
+        .iter()
+        .filter(|item| visible(&item.rect()))
+        .collect();
+    // (row, first column, run), in reading order so a run never lands on the
+    // letters of the run before it.
+    let mut runs: Vec<(u16, u16, &Item)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Item::Text { rect, c, clip, .. } = item else {
+            continue;
+        };
+        if c[3] < 40 {
+            continue;
+        }
+        let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        if clip.is_some_and(|clip| !clip.contains(cx, cy)) {
+            continue;
+        }
+        // Something painted later and opaque over the run hides it.
+        let hidden = items[index + 1..].iter().any(|later| match later {
+            Item::Box {
+                rect,
+                bg: Some(bg),
+                clip,
+                ..
+            } => {
+                bg[3] >= 240
+                    && rect.contains(cx, cy)
+                    && clip.is_none_or(|clip| clip.contains(cx, cy))
+            }
+            Item::Image { rect, .. } => rect.contains(cx, cy),
+            _ => false,
+        });
+        let row = ((cy - view_y) / ch).floor();
+        if hidden || row < 0.0 || row >= f32::from(area.height) {
+            continue;
+        }
+        runs.push((row as u16, (rect.x / cw).round().max(0.0) as u16, item));
+    }
+    runs.sort_by_key(|(row, first, _)| (*row, *first));
+    let mut free = vec![0u16; usize::from(area.height)];
+    for (row, natural, item) in runs {
+        let Item::Text { s, c, fw, deco, .. } = item else {
+            continue;
+        };
+        let first = natural.max(free[usize::from(row)]);
+        let mut modifier = Modifier::empty();
+        if *fw >= 600 {
+            modifier |= Modifier::BOLD;
+        }
+        if *deco == 1 {
+            modifier |= Modifier::UNDERLINED;
+        }
+        let mut col = first;
+        for letter in s.chars() {
+            if col >= area.width {
+                break;
+            }
+            if !letter.is_whitespace() && !letter.is_control() {
+                let cell = &mut buffer[(area.x + col, area.y + row)];
+                let behind = paper(cell.symbol(), cell.fg, cell.bg);
+                let mut utf8 = [0u8; 4];
+                cell.set_symbol(letter.encode_utf8(&mut utf8));
+                cell.set_fg(Color::Rgb(c[0], c[1], c[2]));
+                cell.set_bg(behind);
+                cell.modifier = modifier;
+            }
+            col += 1;
+        }
+        free[usize::from(row)] = col;
+    }
+}
+
+/// The background colour of a drawn cell: the paper under Braille dots, or
+/// the mean of a half block's two colours.
+fn paper(symbol: &str, fg: Color, bg: Color) -> Color {
+    let braille = symbol
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+    match (fg, bg) {
+        _ if braille => bg,
+        (Color::Rgb(a, b, c), Color::Rgb(d, e, f)) => Color::Rgb(
+            ((u16::from(a) + u16::from(d)) / 2) as u8,
+            ((u16::from(b) + u16::from(e)) / 2) as u8,
+            ((u16::from(c) + u16::from(f)) / 2) as u8,
+        ),
+        _ => bg,
     }
 }
 

@@ -2293,11 +2293,11 @@ impl App {
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
         if self.graphics.is_halfblocks() {
-            // Three layout pixels per column, six per row: a page wide enough to lay out
-            // and drawn at 1.5 layout pixels per sample, so body text spans ten samples.
+            // One cell is 7x14 layout pixels, so ordinary text is about one
+            // letter per cell and can be drawn as terminal characters.
             return (
-                (u32::from(self.term_cols) * 3).clamp(560, 2560),
-                (u32::from(self.term_rows) * 6).clamp(400, 1600),
+                (u32::from(self.term_cols) * 7).clamp(800, 3200),
+                (u32::from(self.term_rows) * 14).clamp(600, 2000),
             );
         }
         let cell = self.graphics.cell_size().unwrap_or((8, 16));
@@ -2602,8 +2602,15 @@ impl App {
                 }
             }
         }
+        // Half blocks show the page's text as terminal characters, so the
+        // pixels leave it out.
+        let paint_scene = if self.graphics.is_halfblocks() {
+            Arc::new(scene.without_text())
+        } else {
+            scene.clone()
+        };
         let request = BandRequest {
-            scene: scene.clone(),
+            scene: paint_scene,
             images,
             top,
             height,

@@ -945,6 +945,8 @@ fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) ->
     };
     if !app.graphics.paint(frame, area, &key, &image) {
         fill(frame, area, theme.bg);
+    } else if app.graphics.is_halfblocks() {
+        super::dots::overlay_text(frame.buffer_mut(), area, &scene, view_y, vw, vh);
     }
     true
 }

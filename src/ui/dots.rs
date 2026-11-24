@@ -47,10 +47,21 @@ impl Grid {
             )
             .to_rgb8();
         let pixels = image::imageops::unsharpen(&pixels, 1.0, 3);
+        let fine = image::imageops::unsharpen(
+            &image
+                .resize_exact(
+                    u32::from(width) * FINE.0,
+                    u32::from(height) * FINE.1,
+                    FilterType::Lanczos3,
+                )
+                .to_rgb8(),
+            1.0,
+            3,
+        );
         let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
         for row in 0..u32::from(height) {
             for col in 0..u32::from(width) {
-                cells.push(glyph(&pixels, col * SAMPLES.0, row * SAMPLES.1));
+                cells.push(glyph(&pixels, &fine, col * SAMPLES.0, row * SAMPLES.1));
             }
         }
         Self {
@@ -229,60 +240,104 @@ const QUADRANT: [char; 16] = [
     ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
 ];
 
-/// The two-colour quadrant block closest to the cell's samples.
-fn quadrants(cell: &[(&Rgb<u8>, usize, usize)]) -> Glyph {
-    let quarter = |p: &(&Rgb<u8>, usize, usize)| (p.1 / 2) * 2 + p.2;
-    let bit = |q: usize| match q {
-        0 => 1,
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    };
-    let mut best: Option<(u64, Glyph)> = None;
-    for mask in [3usize, 5, 1, 2, 4, 8, 6, 9, 7, 11, 13, 14, 10, 12] {
-        let (mut on, mut off) = (Vec::new(), Vec::new());
-        for p in cell {
-            if mask & bit(quarter(p)) != 0 {
-                on.push(p.0);
-            } else {
-                off.push(p.0);
+/// Samples across and down in one cell for photo shapes.
+const FINE: (u32, u32) = (4, 8);
+
+/// Block shapes a photo cell may take: quadrants, bottom bars of 1/8 to 7/8
+/// and left bars of 1/4 and 3/4. Each is a bit mask over the 4x8 samples
+/// (bit `row * 4 + col`); the other colour fills the rest.
+fn shapes() -> &'static [(char, u32)] {
+    static TABLE: std::sync::OnceLock<Vec<(char, u32)>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mask = |on: &dyn Fn(u32, u32) -> bool| {
+            let mut m = 0u32;
+            for row in 0..FINE.1 {
+                for col in 0..FINE.0 {
+                    if on(row, col) {
+                        m |= 1 << (row * FINE.0 + col);
+                    }
+                }
             }
+            m
+        };
+        let mut table = Vec::new();
+        for q in [3usize, 5, 1, 2, 4, 8, 6, 9, 7, 11, 13, 14, 10, 12] {
+            let m = mask(&|row, col| {
+                let bit = match (row / 4, col / 2) {
+                    (0, 0) => 1,
+                    (0, _) => 2,
+                    (_, 0) => 4,
+                    _ => 8,
+                };
+                q & bit != 0
+            });
+            table.push((QUADRANT[q], m));
         }
-        let (fg, bg) = (average(&on), average(&off));
-        let error: u64 = cell
-            .iter()
-            .map(|p| {
-                let m = if mask & bit(quarter(p)) != 0 { fg } else { bg };
-                (0..3)
-                    .map(|i| {
-                        let d = i64::from(p.0[i]) - i64::from(m[i]);
-                        (d * d) as u64
-                    })
-                    .sum::<u64>()
-            })
-            .sum();
-        if best.as_ref().is_none_or(|(e, _)| error < *e) {
-            best = Some((
-                error,
-                Glyph {
-                    symbol: QUADRANT[mask],
-                    fg: enhance(fg),
-                    bg: enhance(bg),
-                },
-            ));
+        for (c, k) in [
+            '\u{2581}', '\u{2582}', '\u{2583}', '\u{2585}', '\u{2586}', '\u{2587}',
+        ]
+        .into_iter()
+        .zip([1u32, 2, 3, 5, 6, 7])
+        {
+            table.push((c, mask(&|row, _| row >= 8 - k)));
         }
-    }
-    best.map_or(
-        Glyph {
-            symbol: ' ',
-            fg: [0; 3],
-            bg: [0; 3],
-        },
-        |(_, g)| g,
-    )
+        table.push(('\u{258e}', mask(&|_, col| col < 1)));
+        table.push(('\u{258a}', mask(&|_, col| col < 3)));
+        table
+    })
 }
 
-fn glyph(pixels: &RgbImage, x: u32, y: u32) -> Glyph {
+/// The block shape and two colours that best match a photo cell.
+fn photo(fine: &RgbImage, x: u32, y: u32) -> Glyph {
+    let mut samples = [[0i64; 3]; 32];
+    for row in 0..FINE.1 {
+        for col in 0..FINE.0 {
+            let p = fine.get_pixel(x + col, y + row);
+            samples[(row * FINE.0 + col) as usize] =
+                [i64::from(p[0]), i64::from(p[1]), i64::from(p[2])];
+        }
+    }
+    let total: [i64; 3] = (0..3)
+        .map(|i| samples.iter().map(|s| s[i]).sum())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or([0; 3]);
+    let energy: i64 = samples.iter().flatten().map(|v| v * v).sum();
+    let mut best = (i64::MAX, ' ', [0u8; 3], [0u8; 3]);
+    for &(symbol, mask) in shapes() {
+        let (mut on, mut n) = ([0i64; 3], 0i64);
+        for (i, s) in samples.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                n += 1;
+                for c in 0..3 {
+                    on[c] += s[c];
+                }
+            }
+        }
+        let m = 32 - n;
+        if n == 0 || m == 0 {
+            continue;
+        }
+        let off = [total[0] - on[0], total[1] - on[1], total[2] - on[2]];
+        // Squared error of two flat colours: energy minus what each side's
+        // mean explains.
+        let explained: i64 = (0..3)
+            .map(|c| on[c] * on[c] / n + off[c] * off[c] / m)
+            .sum();
+        let error = energy - explained;
+        if error < best.0 {
+            let mean = |sum: [i64; 3], k: i64| [0, 1, 2].map(|c| (sum[c] / k) as u8);
+            best = (error, symbol, mean(on, n), mean(off, m));
+        }
+    }
+    Glyph {
+        symbol: best.1,
+        fg: enhance(best.2),
+        bg: enhance(best.3),
+    }
+}
+
+fn glyph(pixels: &RgbImage, fine: &RgbImage, x: u32, y: u32) -> Glyph {
     let mut cell: Vec<(&Rgb<u8>, usize, usize)> = Vec::with_capacity(8);
     for row in 0..4usize {
         for col in 0..2usize {
@@ -311,7 +366,7 @@ fn glyph(pixels: &RgbImage, x: u32, y: u32) -> Glyph {
     // Photos and soft edges keep their colour in quadrants; Braille is for
     // sharp, thin ink such as icons and rules.
     if high - low < SHARP || ink_count > 2 {
-        return quadrants(&cell);
+        return photo(fine, x * 2, y * 2);
     }
     let mut mask = 0u32;
     let (mut ink, mut paper) = (Vec::new(), Vec::new());

@@ -233,6 +233,8 @@ pub struct App {
     /// When the page layout was last read, and how many reads in a row changed it.
     scene_at: Instant,
     scene_churn: u32,
+    /// Page zoom as an index into `ZOOM_STEPS`.
+    zoom: usize,
     scene_tried: std::collections::HashSet<String>,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
@@ -353,6 +355,7 @@ impl App {
             probe_busy: false,
             scene_at: Instant::now(),
             scene_churn: 0,
+            zoom: DEFAULT_ZOOM,
             scene_tried: std::collections::HashSet::new(),
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
@@ -744,6 +747,9 @@ impl App {
             Action::Activate { new_tab } => self.activate_selection(new_tab),
             Action::PageClick { col, row, new_tab } => self.page_click(col, row, new_tab),
             Action::ToggleRendered => self.toggle_rendered(),
+            Action::Zoom(step) => self
+                .set_zoom((self.zoom as i32 + step).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize),
+            Action::ZoomReset => self.set_zoom(DEFAULT_ZOOM),
             Action::ActivateId {
                 element_id,
                 href,
@@ -2285,6 +2291,13 @@ impl App {
         self.activate_kind(hit.k, hit.id, hit.href, new_tab);
     }
 
+    fn set_zoom(&mut self, index: usize) {
+        self.zoom = index;
+        self.status = format!("Zoom {}%.", ZOOM_STEPS[index]);
+        self.raster_dirty = true;
+        self.refresh_scene();
+    }
+
     fn toggle_rendered(&mut self) {
         if !self.graphics.draws_pixels() {
             self.status = "This terminal cannot show pictures, so Rover shows page text.".into();
@@ -2303,7 +2316,7 @@ impl App {
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
         if self.graphics.is_halfblocks() {
-            return halfblock_viewport(self.term_cols, self.term_rows);
+            return halfblock_viewport(self.term_cols, self.term_rows, ZOOM_STEPS[self.zoom]);
         }
         let cell = self.graphics.cell_size().unwrap_or((8, 16));
         layout_viewport(self.term_cols, self.term_rows, cell)
@@ -2907,16 +2920,24 @@ pub fn layout_viewport(cols: u16, rows: u16, cell: (u16, u16)) -> (u32, u32) {
     )
 }
 
+/// Page zoom levels, in percent.
+const ZOOM_STEPS: [u32; 6] = [75, 100, 125, 150, 200, 250];
+
+/// Index of 100% in `ZOOM_STEPS`.
+const DEFAULT_ZOOM: usize = 1;
+
 /// CSS size of the page's window in the half-block renderer.
 ///
-/// Pages are laid out at a desktop browser width, not a fixed pixel count per
-/// cell, so a page is not blown up on a wide terminal. The height keeps pixels
-/// square (a cell is twice as tall as wide).
-fn halfblock_viewport(cols: u16, rows: u16) -> (u32, u32) {
-    let width = (u32::from(cols) * 4).clamp(1024, 2560);
+/// At 100% pages are laid out at a desktop browser width, not a fixed pixel
+/// count per cell, so a page is not blown up on a wide terminal. Zooming in
+/// narrows the layout, which gives every picture more cells. The height keeps
+/// pixels square (a cell is twice as tall as wide).
+fn halfblock_viewport(cols: u16, rows: u16, zoom: u32) -> (u32, u32) {
+    let base = (u32::from(cols) * 4).clamp(1024, 2560);
+    let width = (base * 100 / zoom.max(1)).max(320);
     let per_cell = f64::from(width) / f64::from(cols.max(1));
     let height = (f64::from(rows) * per_cell * 2.0).round() as u32;
-    (width, height.clamp(480, 3200))
+    (width, height.clamp(240, 3200))
 }
 
 #[cfg(test)]
@@ -2924,9 +2945,10 @@ fn halfblock_viewport(cols: u16, rows: u16) -> (u32, u32) {
 mod tests {
     #[test]
     fn halfblock_layout_uses_a_desktop_width_with_square_pixels() {
-        assert_eq!(super::halfblock_viewport(200, 55), (1024, 563));
-        assert_eq!(super::halfblock_viewport(362, 95).0, 1448);
-        assert_eq!(super::halfblock_viewport(900, 50).0, 2560);
+        assert_eq!(super::halfblock_viewport(200, 55, 100), (1024, 563));
+        assert_eq!(super::halfblock_viewport(362, 95, 100).0, 1448);
+        assert_eq!(super::halfblock_viewport(900, 50, 100).0, 2560);
+        assert_eq!(super::halfblock_viewport(200, 55, 200).0, 512);
     }
 
     #[test]

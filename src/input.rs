@@ -62,6 +62,10 @@ pub enum Action {
     PageClick { col: u16, row: u16, new_tab: bool },
     /// Switch between Rover's drawn page and page text.
     ToggleRendered,
+    /// Zoom the page in or out by steps.
+    Zoom(i32),
+    /// Return the page to 100%.
+    ZoomReset,
     ActivateId {
         /// Element id.
         element_id: String,
@@ -159,6 +163,7 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
         ("alt+left / alt+right", "Back / forward"),
         ("ctrl+r  f5", "Reload"),
         ("f2", "Switch between the drawn page and page text"),
+        ("+ / - / 0", "Zoom the page in / out / back to 100%"),
         ("ctrl+t / ctrl+w", "New tab / close tab"),
         ("ctrl+tab / ctrl+shift+tab", "Next / previous tab"),
         ("alt+1 to alt+8", "Switch tab"),
@@ -306,6 +311,9 @@ fn browse_key(app: &App, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> O
         KeyCode::Char('b') if ctrl => Some(Action::Sidebar(Sidebar::Bookmarks)),
         KeyCode::Char('h') if ctrl => Some(Action::Sidebar(Sidebar::History)),
         KeyCode::Char('j') if ctrl => Some(Action::Sidebar(Sidebar::Downloads)),
+        KeyCode::Char('+' | '=') => Some(Action::Zoom(1)),
+        KeyCode::Char('-' | '_') => Some(Action::Zoom(-1)),
+        KeyCode::Char('0') => Some(Action::ZoomReset),
         KeyCode::Char('s') => Some(Action::Settings),
         KeyCode::Char('o') => Some(Action::Browsers),
         KeyCode::Char('y') => Some(Action::Copy),

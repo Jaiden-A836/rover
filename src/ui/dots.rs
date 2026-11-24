@@ -64,20 +64,30 @@ pub struct Grid {
 impl Grid {
     /// Reduce `image` to a grid of `width` x `height` cells.
     pub fn build(image: &DynamicImage, width: u16, height: u16) -> Self {
-        let pixels = image::imageops::unsharpen(
-            &resize_linear(
-                image,
-                u32::from(width) * SAMPLES.0,
-                u32::from(height) * SAMPLES.1,
-            ),
-            1.0,
-            3,
-        );
-        let fine = image::imageops::unsharpen(
-            &resize_linear(image, u32::from(width) * FINE.0, u32::from(height) * FINE.1),
-            1.0,
-            3,
-        );
+        let linear = to_linear(image);
+        let (pixels, fine) = std::thread::scope(|scope| {
+            let coarse = scope.spawn(|| {
+                image::imageops::unsharpen(
+                    &shrink(
+                        &linear,
+                        u32::from(width) * SAMPLES.0,
+                        u32::from(height) * SAMPLES.1,
+                    ),
+                    1.0,
+                    3,
+                )
+            });
+            let fine = image::imageops::unsharpen(
+                &shrink(
+                    &linear,
+                    u32::from(width) * FINE.0,
+                    u32::from(height) * FINE.1,
+                ),
+                1.0,
+                3,
+            );
+            (coarse.join().unwrap_or_default(), fine)
+        });
         let (w, h) = (usize::from(width), usize::from(height));
         let indexed = INDEXED.load(std::sync::atomic::Ordering::Relaxed);
         let mut cells = Vec::with_capacity(w * h);
@@ -164,20 +174,31 @@ impl Grid {
     }
 }
 
-/// Shrink `image` averaging in linear light, so an edge between dark and light
-/// keeps its true brightness instead of turning muddy.
-fn resize_linear(image: &DynamicImage, width: u32, height: u32) -> RgbImage {
-    let mut linear = image.to_rgb32f();
-    for p in linear.pixels_mut() {
-        for c in &mut p.0 {
-            *c = if *c <= 0.04045 {
-                *c / 12.92
+/// The image in linear light, so averaging an edge between dark and light keeps
+/// its true brightness instead of turning muddy.
+fn to_linear(image: &DynamicImage) -> image::Rgb32FImage {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
             } else {
-                ((*c + 0.055) / 1.055).powf(2.4)
-            };
-        }
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let rgb = image.to_rgb8();
+    let mut out = image::Rgb32FImage::new(rgb.width(), rgb.height());
+    for (to, from) in out.pixels_mut().zip(rgb.pixels()) {
+        to.0 = from.0.map(|c| table[usize::from(c)]);
     }
-    let mut small = image::imageops::resize(&linear, width, height, FilterType::Lanczos3);
+    out
+}
+
+/// Resize a linear-light image and return it as 8-bit sRGB.
+fn shrink(linear: &image::Rgb32FImage, width: u32, height: u32) -> RgbImage {
+    let mut small = image::imageops::resize(linear, width, height, FilterType::Lanczos3);
     for p in small.pixels_mut() {
         for c in &mut p.0 {
             let v = c.clamp(0.0, 1.0);

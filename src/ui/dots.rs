@@ -81,6 +81,22 @@ impl Grid {
     }
 }
 
+/// Add contrast and colour to a photo colour.
+///
+/// A terminal shows few colours and few samples, so a flat-looking photo turns
+/// to mush. An S-curve on brightness and a lift in saturation keep a subject
+/// apart from its background. White and black barely move.
+fn enhance(colour: [u8; 3]) -> [u8; 3] {
+    let y = (0.299 * f32::from(colour[0])
+        + 0.587 * f32::from(colour[1])
+        + 0.114 * f32::from(colour[2]))
+        / 255.0;
+    let curved = y + (y * y * (3.0 - 2.0 * y) - y) * 0.6;
+    let shift = (curved - y) * 255.0;
+    let y = y * 255.0;
+    colour.map(|c| (y + (f32::from(c) - y) * 1.35 + shift).clamp(0.0, 255.0) as u8)
+}
+
 /// Write the page's text runs into `buffer` as terminal characters.
 ///
 /// Pixels cannot carry small letters in a terminal, but a cell can hold a real
@@ -250,8 +266,8 @@ fn quadrants(cell: &[(&Rgb<u8>, usize, usize)]) -> Glyph {
                 error,
                 Glyph {
                     symbol: QUADRANT[mask],
-                    fg,
-                    bg,
+                    fg: enhance(fg),
+                    bg: enhance(bg),
                 },
             ));
         }

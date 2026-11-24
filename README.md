@@ -216,7 +216,7 @@ cargo build --release
 - Not supported: `backdrop-filter` (the translucent background still draws, but what is behind it is not blurred), conic gradients, filters on text, video playback (a single frame is drawn), and masks that use `mask-size`, `mask-position` or `mask-composite`.
 - Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again.
 - Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing). When only part of the page differs, or an image arrives, Rover repaints just those rows of the painted band and keeps the rest. The selected link stays selected when the layout shifts.
-- The drawn view needs a terminal with Kitty, iTerm2, or Sixel graphics. Other terminals use the text view.
+- The drawn view uses Kitty, iTerm2, or Sixel graphics when the terminal answers for them, and half blocks otherwise. `f2` switches to the text view.
 
 ## Testing the drawn view by hand
 
@@ -224,7 +224,7 @@ What is tested without a graphics terminal: the layout reader runs against a rea
 
 To check a terminal yourself:
 
-If your terminal supports a graphics protocol but does not answer Rover's queries (common inside tmux), force one with `rover --graphics kitty|iterm2|sixel` or `ROVER_GRAPHICS`. `--graphics halfblocks` draws the page with Unicode half blocks in any true-color terminal; it works anywhere but has only two pixels per cell, so small text is not readable. Terminals with no graphics (for example Apple's Terminal.app) use the text view by default.
+If your terminal supports a graphics protocol but does not answer Rover's queries (common inside tmux), force one with `rover --graphics kitty|iterm2|sixel` or `ROVER_GRAPHICS`. Half blocks are the automatic fallback (including Apple's Terminal.app, in 256 colors); they have only two pixels per cell, so small text is not readable. `--graphics text` forces the text view.
 
 1. Run `rover --check-graphics` in the terminal. It prints the protocol it detected, the cell size in pixels, and the size in cells (the page is laid out at the terminal's pixel width divided by its density, which Rover takes from the cell height: 16 pixels is one-to-one) and draws a test card: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border. Resize the window and the card should rescale. `graphics: text` means the terminal answered no protocol.
 2. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later.

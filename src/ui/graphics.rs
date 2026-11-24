@@ -184,13 +184,14 @@ impl Graphics {
         if !color {
             return Self::text();
         }
-        // Half-blocks and a false protocol match turn the terminal into colored
-        // noise. Only a protocol the terminal actually answered for is used.
+        // A protocol the terminal answered for wins. Otherwise colour cells
+        // carry the page as half blocks, which the colour reduction keeps
+        // readable on terminals without 24-bit colour.
         match Picker::from_query_stdio() {
             Ok(picker) if !matches!(picker.protocol_type(), ProtocolType::Halfblocks) => {
                 Self::from_picker(picker)
             }
-            _ => Self::text(),
+            _ => Self::from_picker(forced_picker(ProtocolType::Halfblocks)),
         }
     }
 

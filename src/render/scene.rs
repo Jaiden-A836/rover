@@ -480,6 +480,28 @@ impl Scene {
             .map(|(index, _)| index)
     }
 
+    /// The hit at a point, or else the closest one within `slack` pixels.
+    ///
+    /// A terminal cell is far larger than a line of small text, so a click a
+    /// cell away from a link still means the link.
+    pub fn hit_near(&self, x: f32, y: f32, slack: f32) -> Option<usize> {
+        if let Some(index) = self.hit_at(x, y) {
+            return Some(index);
+        }
+        self.hits
+            .iter()
+            .enumerate()
+            .filter_map(|(index, hit)| {
+                let rect = &hit.rect;
+                let dx = (rect.x - x).max(x - (rect.x + rect.w)).max(0.0);
+                let dy = (rect.y - y).max(y - (rect.y + rect.h)).max(0.0);
+                let distance = dx.hypot(dy);
+                (distance <= slack).then_some((index, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|(index, _)| index)
+    }
+
     /// Image sources the scene needs, with the element id to read each from.
     pub fn image_sources(&self) -> Vec<(String, String)> {
         let mut seen = std::collections::HashSet::new();
@@ -512,5 +534,8 @@ mod tests {
         assert_eq!(scene.items.len(), 2);
         assert_eq!(scene.hit_at(5.0, 5.0), Some(0));
         assert_eq!(scene.hit_at(90.0, 40.0), None);
+        // A click just outside a small link still reaches it, a far one does not.
+        assert_eq!(scene.hit_near(5.0, 20.0, 8.0), Some(0));
+        assert_eq!(scene.hit_near(90.0, 40.0, 8.0), None);
     }
 }

@@ -137,6 +137,12 @@ fn forced_picker(protocol: ProtocolType) -> Picker {
     picker
 }
 
+/// Drawing size of one cell on the half-block path: one pixel across and two
+/// down at the terminal, painted at twice that so the downscale smooths text.
+/// The page is laid out at half of it, so a cell spans three layout pixels
+/// across and six down and ordinary text is tall enough to read.
+pub const HALFBLOCK_CELL: (u16, u16) = (6, 12);
+
 /// The graphics path chosen for this process.
 pub struct Graphics {
     picker: Option<Picker>,
@@ -208,9 +214,19 @@ impl Graphics {
     /// Pixel size of one terminal cell, when the terminal reports it.
     pub fn cell_size(&self) -> Option<(u16, u16)> {
         self.picker.as_ref().map(|picker| {
+            if self.is_halfblocks() {
+                return HALFBLOCK_CELL;
+            }
             let size = picker.font_size();
             (size.width.max(1), size.height.max(1))
         })
+    }
+
+    /// Whether the page is carried by coloured half-block cells.
+    pub fn is_halfblocks(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| matches!(picker.protocol_type(), ProtocolType::Halfblocks))
     }
 
     /// Whether a drawing for `key` is already prepared.
@@ -243,11 +259,16 @@ impl Graphics {
                 }
             }
         }
+        let filter = if self.is_halfblocks() {
+            FilterType::Lanczos3
+        } else {
+            FilterType::Triangle
+        };
         let Some(protocol) = self.protocols.get_mut(key) else {
             return false;
         };
         frame.render_stateful_widget(
-            StatefulImage::new().resize(Resize::Scale(Some(FilterType::Triangle))),
+            StatefulImage::new().resize(Resize::Scale(Some(filter))),
             area,
             protocol,
         );

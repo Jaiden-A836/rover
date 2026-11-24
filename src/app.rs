@@ -634,7 +634,7 @@ impl App {
             self.press.as_mut().and_then(|press| {
                 let dy = position.y as i32 - press.row as i32;
                 let dx = position.x as i32 - press.column as i32;
-                if dy.abs() < 1 && dx.abs() < 2 {
+                if dy.abs() < 2 && dx.abs() < 3 {
                     return None;
                 }
                 press.moved = true;
@@ -2265,7 +2265,8 @@ impl App {
             + (f32::from(row.saturating_sub(geom.area.y)) + 0.5)
                 / f32::from(geom.area.height.max(1))
                 * geom.vh;
-        let Some(index) = scene.hit_at(fx, fy) else {
+        let slack = (geom.vh / f32::from(geom.area.height.max(1))) * 0.6;
+        let Some(index) = scene.hit_near(fx, fy, slack) else {
             return;
         };
         tab.selected = index;
@@ -2291,6 +2292,14 @@ impl App {
 
     /// Layout size handed to the browser, in CSS pixels.
     fn scene_viewport(&self) -> (u32, u32) {
+        if self.graphics.is_halfblocks() {
+            // Three layout pixels per column, six per row: a narrow page whose
+            // text survives the drop to one pixel per column.
+            return (
+                (u32::from(self.term_cols) * 3).clamp(560, 1920),
+                (u32::from(self.term_rows) * 6).clamp(300, 1200),
+            );
+        }
         let cell = self.graphics.cell_size().unwrap_or((8, 16));
         layout_viewport(self.term_cols, self.term_rows, cell)
     }

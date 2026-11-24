@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 /// Draw Rover into `frame` and record click targets.
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    super::dots::set_indexed(app.caps.color && !app.caps.truecolor);
     draw_frame(frame, app);
     if app.caps.color && !app.caps.truecolor {
         reduce_to_256(frame.buffer_mut());

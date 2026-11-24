@@ -21,6 +21,31 @@ const FLAT: i32 = 20;
 /// Luminance spread at or above which thin ink is drawn as Braille dots.
 const SHARP: i32 = 170;
 
+static INDEXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the grid builder whether the terminal shows only the 256-colour palette.
+pub fn set_indexed(on: bool) {
+    INDEXED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The palette colour nearest `c`, as the terminal will show it.
+fn snap(c: [i32; 3]) -> [u8; 3] {
+    let c = c.map(|v| v.clamp(0, 255) as u8);
+    let i = i32::from(super::view::rgb_to_256(c[0], c[1], c[2]));
+    if i >= 232 {
+        let g = (8 + 10 * (i - 232)) as u8;
+        [g; 3]
+    } else {
+        let i = i - 16;
+        let level = |n: i32| if n == 0 { 0 } else { (55 + 40 * n) as u8 };
+        [level(i / 36), level(i / 6 % 6), level(i % 6)]
+    }
+}
+
+/// Share of a cell's palette error handed on; full strength turns grey
+/// backgrounds into coloured speckle.
+const DIFFUSION: f32 = 0.45;
+
 /// One prepared cell.
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -39,29 +64,76 @@ pub struct Grid {
 impl Grid {
     /// Reduce `image` to a grid of `width` x `height` cells.
     pub fn build(image: &DynamicImage, width: u16, height: u16) -> Self {
-        let pixels = image
-            .resize_exact(
+        let pixels = image::imageops::unsharpen(
+            &resize_linear(
+                image,
                 u32::from(width) * SAMPLES.0,
                 u32::from(height) * SAMPLES.1,
-                FilterType::Lanczos3,
-            )
-            .to_rgb8();
-        let pixels = image::imageops::unsharpen(&pixels, 1.0, 3);
-        let fine = image::imageops::unsharpen(
-            &image
-                .resize_exact(
-                    u32::from(width) * FINE.0,
-                    u32::from(height) * FINE.1,
-                    FilterType::Lanczos3,
-                )
-                .to_rgb8(),
+            ),
             1.0,
             3,
         );
-        let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
-        for row in 0..u32::from(height) {
-            for col in 0..u32::from(width) {
-                cells.push(glyph(&pixels, &fine, col * SAMPLES.0, row * SAMPLES.1));
+        let fine = image::imageops::unsharpen(
+            &resize_linear(image, u32::from(width) * FINE.0, u32::from(height) * FINE.1),
+            1.0,
+            3,
+        );
+        let (w, h) = (usize::from(width), usize::from(height));
+        let indexed = INDEXED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut cells = Vec::with_capacity(w * h);
+        // Colour error handed on to the cells right and below (Floyd-Steinberg),
+        // so a smooth ramp dithers between palette colours instead of banding.
+        let mut carry = vec![[0f32; 3]; w * (h + 1) + 2];
+        for row in 0..h {
+            for col in 0..w {
+                let mut g = glyph(
+                    &pixels,
+                    &fine,
+                    col as u32 * SAMPLES.0,
+                    row as u32 * SAMPLES.1,
+                );
+                if indexed {
+                    let braille = ('\u{2800}'..='\u{28ff}').contains(&g.symbol);
+                    let i = row * w + col;
+                    let bias = if braille { [0.0; 3] } else { carry[i] };
+                    let weight = if g.symbol == '\u{2580}' {
+                        0.5
+                    } else {
+                        shapes()
+                            .iter()
+                            .find(|s| s.0 == g.symbol)
+                            .map_or(0.5, |s| s.1.count_ones() as f32 / 32.0)
+                    };
+                    let mut err = [0f32; 3];
+                    for (colour, share) in [(&mut g.fg, weight), (&mut g.bg, 1.0 - weight)] {
+                        let want: [f32; 3] = [0, 1, 2].map(|c| f32::from(colour[c]) + bias[c]);
+                        let got = snap(want.map(|v| v.round() as i32));
+                        for c in 0..3 {
+                            err[c] += (want[c] - f32::from(got[c])) * share;
+                        }
+                        *colour = got;
+                    }
+                    if !braille {
+                        let mut give = |at: usize, k: f32| {
+                            for c in 0..3 {
+                                carry[at][c] += err[c] * k * DIFFUSION;
+                            }
+                        };
+                        if col + 1 < w {
+                            give(i + 1, 7.0 / 16.0);
+                        }
+                        if row + 1 < h {
+                            if col > 0 {
+                                give(i + w - 1, 3.0 / 16.0);
+                            }
+                            give(i + w, 5.0 / 16.0);
+                            if col + 1 < w {
+                                give(i + w + 1, 1.0 / 16.0);
+                            }
+                        }
+                    }
+                }
+                cells.push(g);
             }
         }
         Self {
@@ -90,6 +162,33 @@ impl Grid {
             }
         }
     }
+}
+
+/// Shrink `image` averaging in linear light, so an edge between dark and light
+/// keeps its true brightness instead of turning muddy.
+fn resize_linear(image: &DynamicImage, width: u32, height: u32) -> RgbImage {
+    let mut linear = image.to_rgb32f();
+    for p in linear.pixels_mut() {
+        for c in &mut p.0 {
+            *c = if *c <= 0.04045 {
+                *c / 12.92
+            } else {
+                ((*c + 0.055) / 1.055).powf(2.4)
+            };
+        }
+    }
+    let mut small = image::imageops::resize(&linear, width, height, FilterType::Lanczos3);
+    for p in small.pixels_mut() {
+        for c in &mut p.0 {
+            let v = c.clamp(0.0, 1.0);
+            *c = if v <= 0.003_130_8 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+        }
+    }
+    DynamicImage::ImageRgb32F(small).to_rgb8()
 }
 
 /// Add contrast and colour to a photo colour.

@@ -3,10 +3,10 @@
 //! The scene becomes an SVG document that `resvg` draws, using fonts installed
 //! on this computer. Only the band of the page near the viewport is painted.
 
-use super::scene::{Gradient, Item, Rect, Rgba, Scene, Shadow};
+use super::scene::{Effect, Gradient, Item, Rect, Rgba, Scene, Shadow, Stop};
 use base64::Engine;
 use image::{DynamicImage, RgbaImage};
-use resvg::usvg;
+use resvg::usvg::{self, fontdb};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
@@ -39,6 +39,13 @@ pub struct BandRequest {
     pub height: f32,
     /// Device pixels per CSS pixel.
     pub scale: f32,
+    /// System fonts plus the page's web fonts. `None` uses system fonts only.
+    pub fonts: Option<Arc<fontdb::Database>>,
+}
+
+/// The fonts every page starts from.
+pub fn system_fonts() -> Arc<fontdb::Database> {
+    options().fontdb.clone()
 }
 
 fn options() -> &'static usvg::Options<'static> {
@@ -119,7 +126,19 @@ pub fn paint_band(request: &BandRequest) -> Result<Band, String> {
     let pixel_w = (scene.width * scale).ceil().max(1.0) as u32;
     let pixel_h = (height * scale).ceil().max(1.0) as u32;
     let svg = build_svg(scene, &request.images, top, height);
-    let tree = usvg::Tree::from_str(&svg, options())
+    let with_fonts;
+    let chosen = match &request.fonts {
+        Some(db) => {
+            with_fonts = usvg::Options {
+                fontdb: db.clone(),
+                font_family: options().font_family.clone(),
+                ..usvg::Options::default()
+            };
+            &with_fonts
+        }
+        None => options(),
+    };
+    let tree = usvg::Tree::from_str(&svg, chosen)
         .map_err(|err| format!("the page could not be painted: {err}"))?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixel_w, pixel_h)
         .ok_or_else(|| "the page is too large to paint".to_string())?;
@@ -145,6 +164,7 @@ pub fn patch_band(
     scene: &Arc<Scene>,
     images: HashMap<String, Arc<DynamicImage>>,
     span: (f32, f32),
+    fonts: Option<Arc<fontdb::Database>>,
 ) -> Result<Band, String> {
     let rows = band.image.height();
     let per_css = rows as f32 / band.height.max(1.0);
@@ -159,6 +179,7 @@ pub fn patch_band(
         top: band.top + first as f32 / per_css,
         height: (last - first) as f32 / per_css,
         scale: band.scale,
+        fonts,
     })?;
     let mut pixels = band.image.to_rgba8();
     image::imageops::replace(&mut pixels, &strip.image.to_rgba8(), 0, i64::from(first));
@@ -181,6 +202,7 @@ fn build_svg(
     let mut body = String::new();
     let mut clips: HashMap<[i32; 4], usize> = HashMap::new();
     let mut gradients = 0usize;
+    let mut effects: HashMap<String, usize> = HashMap::new();
     let mut filters = 0usize;
     let _ = write!(
         body,
@@ -201,6 +223,14 @@ fn build_svg(
             | Item::Frame { clip, .. } => *clip,
         };
         let open = clip_open(clip, &mut clips, &mut defs, &mut body);
+        let faded = match item {
+            Item::Box { fx, .. } | Item::Text { fx, .. } | Item::Image { fx, .. } => {
+                fx.as_ref().is_some_and(|fx| {
+                    effect_open(fx, &mut effects, &mut gradients, &mut defs, &mut body)
+                })
+            }
+            Item::Frame { .. } => false,
+        };
         match item {
             Item::Frame { .. } => {}
             Item::Box {
@@ -301,6 +331,9 @@ fn build_svg(
                     }
                 }
             }
+        }
+        if faded {
+            body.push_str("</g>");
         }
         if open {
             body.push_str("</g>");
@@ -452,6 +485,175 @@ fn clip_open(
     true
 }
 
+/// Open a group that applies a gradient mask and blend mode. Returns whether
+/// it opened.
+fn effect_open(
+    fx: &Effect,
+    known: &mut HashMap<String, usize>,
+    gradients: &mut usize,
+    defs: &mut String,
+    body: &mut String,
+) -> bool {
+    let blend = match fx.blend.as_str() {
+        "multiply" | "screen" | "overlay" | "darken" | "lighten" | "color-dodge" | "color-burn"
+        | "hard-light" | "soft-light" | "difference" | "exclusion" | "hue" | "saturation"
+        | "color" | "luminosity" => fx.blend.as_str(),
+        _ => "",
+    };
+    if blend.is_empty() && fx.mask.is_none() {
+        return false;
+    }
+    let mut mask = String::new();
+    if let Some(grad) = &fx.mask {
+        let key = format!(
+            "{:?}|{:?}",
+            (fx.rect.x, fx.rect.y, fx.rect.w, fx.rect.h),
+            grad
+        );
+        let next = known.len();
+        let id = *known.entry(key).or_insert_with(|| {
+            let mut inner = String::new();
+            paint_gradient(&mut inner, defs, gradients, fx.rect, grad, 0.0);
+            let _ = write!(
+                defs,
+                r#"<mask id="m{next}" mask-type="alpha" maskUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}">{inner}</mask>"#,
+                fx.rect.x, fx.rect.y, fx.rect.w, fx.rect.h
+            );
+            next
+        });
+        let _ = write!(mask, r#" mask="url(#m{id})""#);
+    }
+    let style = if blend.is_empty() {
+        String::new()
+    } else {
+        format!(r#" style="mix-blend-mode:{blend}""#)
+    };
+    let _ = write!(body, "<g{mask}{style}>");
+    true
+}
+
+/// The SVG paint server for one gradient laid out in a tile of `w` by `h`.
+/// Coordinates are relative to the tile's top left.
+fn gradient_def(id: &str, grad: &Gradient, w: f32, h: f32, units: &str) -> String {
+    let stops: &[Stop] = &grad.st;
+    let first = stops.first().map_or(0.0, |s| s.p);
+    let last = stops.last().map_or(1.0, |s| s.p);
+    let span = (last - first).max(1e-4);
+    // A repeating gradient is one period of its stops, repeated by the paint
+    // server. A plain one keeps its stops where they are and pads the ends.
+    let (lo, hi) = if grad.rep { (first, last) } else { (0.0, 1.0) };
+    let range = (hi - lo).max(1e-4);
+    let mut offsets = String::new();
+    let mut previous = 0.0f32;
+    for stop in stops {
+        let offset = ((stop.p - lo) / range).clamp(0.0, 1.0).max(previous);
+        previous = offset;
+        let _ = write!(
+            offsets,
+            r#"<stop offset="{offset:.4}" stop-color="{}"{}/>"#,
+            hex(stop.c),
+            opacity_attr("stop-opacity", stop.c[3]),
+        );
+    }
+    let spread = if grad.rep { "repeat" } else { "pad" };
+    if grad.k == "r" {
+        let rx = grad.rx.max(0.01);
+        let ry = grad.ry.max(0.01);
+        let grow = if grad.rep { span } else { 1.0 };
+        format!(
+            r#"<radialGradient id="{id}" gradientUnits="{units}" cx="0" cy="0" r="1" spreadMethod="{spread}" gradientTransform="translate({:.3} {:.3}) scale({:.3} {:.3})">{offsets}</radialGradient>"#,
+            grad.cx,
+            grad.cy,
+            rx * grow,
+            ry * grow,
+        )
+    } else {
+        let angle = grad.angle.to_radians();
+        let (dx, dy) = (angle.sin(), -angle.cos());
+        let length = (w * angle.sin()).abs() + (h * angle.cos()).abs();
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let (from, to) = (lo - 0.5, hi - 0.5);
+        format!(
+            r#"<linearGradient id="{id}" gradientUnits="{units}" x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" spreadMethod="{spread}">{offsets}</linearGradient>"#,
+            cx + dx * length * from,
+            cy + dy * length * from,
+            cx + dx * length * to,
+            cy + dy * length * to,
+        )
+    }
+}
+
+/// Paint one gradient layer over `rect`.
+fn paint_gradient(
+    body: &mut String,
+    defs: &mut String,
+    gradients: &mut usize,
+    rect: Rect,
+    grad: &Gradient,
+    radius: f32,
+) {
+    if grad.st.is_empty() {
+        return;
+    }
+    let id = *gradients;
+    *gradients += 1;
+    let name = format!("g{id}");
+    match grad.tile {
+        Some([tx, ty, tw, th]) if tw > 0.0 && th > 0.0 => {
+            if grad.trep {
+                // The pattern repeats the tile across the whole box.
+                let _ = write!(
+                    defs,
+                    r#"<pattern id="p{id}" patternUnits="userSpaceOnUse" x="{}" y="{}" width="{tw}" height="{th}">{}<rect width="{tw}" height="{th}" fill="url(#{name})"/></pattern>"#,
+                    rect.x + tx,
+                    rect.y + ty,
+                    gradient_def(&name, grad, tw, th, "userSpaceOnUse"),
+                );
+                let _ = write!(
+                    body,
+                    r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="url(#p{id})"/>"#,
+                    rect.x, rect.y, rect.w, rect.h
+                );
+            } else {
+                // One tile, drawn at its place inside the box.
+                let tile = Rect {
+                    x: rect.x + tx,
+                    y: rect.y + ty,
+                    w: tw,
+                    h: th,
+                };
+                let shown = tile.intersect(rect);
+                if shown.w <= 0.0 || shown.h <= 0.0 {
+                    return;
+                }
+                let _ = write!(
+                    body,
+                    r#"<g transform="translate({} {})"><defs>{}</defs><rect x="{}" y="{}" width="{}" height="{}" fill="url(#{name})"/></g>"#,
+                    tile.x,
+                    tile.y,
+                    gradient_def(&name, grad, tw, th, "userSpaceOnUse"),
+                    shown.x - tile.x,
+                    shown.y - tile.y,
+                    shown.w,
+                    shown.h,
+                );
+            }
+        }
+        _ => {
+            // Coordinates are relative to the box: draw inside a translated group.
+            let _ = write!(
+                body,
+                r#"<g transform="translate({} {})"><defs>{}</defs><rect width="{}" height="{}" rx="{radius}" fill="url(#{name})"/></g>"#,
+                rect.x,
+                rect.y,
+                gradient_def(&name, grad, rect.w, rect.h, "userSpaceOnUse"),
+                rect.w,
+                rect.h,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     body: &mut String,
@@ -466,27 +668,7 @@ fn paint_box(
 ) {
     let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
     if let Some(grad) = grad {
-        let id = *gradients;
-        *gradients += 1;
-        let angle = grad.angle.to_radians();
-        let (dx, dy) = (angle.sin(), -angle.cos());
-        let _ = write!(
-            defs,
-            r#"<linearGradient id="g{id}" x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"><stop offset="0" stop-color="{}"{}/><stop offset="1" stop-color="{}"{}/></linearGradient>"#,
-            0.5 - dx / 2.0,
-            0.5 - dy / 2.0,
-            0.5 + dx / 2.0,
-            0.5 + dy / 2.0,
-            hex(grad.from),
-            opacity_attr("stop-opacity", grad.from[3]),
-            hex(grad.to),
-            opacity_attr("stop-opacity", grad.to[3]),
-        );
-        let _ = write!(
-            body,
-            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="url(#g{id})"/>"#,
-            rect.x, rect.y, rect.w, rect.h
-        );
+        paint_gradient(body, defs, gradients, rect, grad, radius);
     } else if let Some(bg) = bg {
         let _ = write!(
             body,
@@ -930,6 +1112,7 @@ mod tests {
             top: 0.0,
             height: 60.0,
             scale: 1.0,
+            fonts: None,
         })
         .unwrap();
         let rgba = band.image.to_rgba8();
@@ -945,6 +1128,7 @@ mod tests {
             top: 0.0,
             height: h,
             scale: 1.0,
+            fonts: None,
         })
         .unwrap()
         .image
@@ -1103,6 +1287,7 @@ mod tests {
             top: 0.0,
             height: 100.0,
             scale: 1.0,
+            fonts: None,
         })
         .unwrap()
         .image
@@ -1155,9 +1340,10 @@ mod tests {
             top: 0.0,
             height: 400.0,
             scale: 1.5,
+            fonts: None,
         };
         let band = paint_band(&request(&old)).unwrap();
-        let patched = patch_band(&band, &new, HashMap::new(), span).unwrap();
+        let patched = patch_band(&band, &new, HashMap::new(), span, None).unwrap();
         let full = paint_band(&request(&new)).unwrap();
         assert_eq!(
             patched.image.to_rgba8().as_raw(),
@@ -1175,5 +1361,113 @@ mod tests {
         let b = Scene::parse(r#"{"width":200,"height":500,"items":[]}"#).unwrap();
         assert!(b.changed_span(&a).is_none());
         assert_eq!(a.changed_span(&a), Some(None));
+    }
+
+    fn px(img: &image::RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        img.get_pixel(x, y).0
+    }
+
+    #[test]
+    fn a_gradient_with_three_stops_passes_through_the_middle_color() {
+        let img = paint(
+            r#"{"width":100,"height":30,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":100,"h":30,"grad":{"k":"l","angle":90,"st":[
+                {"p":0,"c":[255,0,0,255]},{"p":0.5,"c":[0,255,0,255]},{"p":1,"c":[0,0,255,255]}]}}]}"#,
+            100.0,
+            30.0,
+        );
+        let mid = px(&img, 50, 15);
+        assert!(mid[1] > 230 && mid[0] < 40 && mid[2] < 40, "{mid:?}");
+        assert!(px(&img, 2, 15)[0] > 220);
+        assert!(px(&img, 97, 15)[2] > 220);
+    }
+
+    #[test]
+    fn a_hard_stop_makes_a_sharp_edge() {
+        let img = paint(
+            r#"{"width":100,"height":20,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":100,"h":20,"grad":{"k":"l","angle":90,"st":[
+                {"p":0,"c":[255,0,0,255]},{"p":0.5,"c":[255,0,0,255]},
+                {"p":0.5,"c":[0,0,255,255]},{"p":1,"c":[0,0,255,255]}]}}]}"#,
+            100.0,
+            20.0,
+        );
+        assert_eq!(px(&img, 45, 10)[..3], [255, 0, 0]);
+        assert_eq!(px(&img, 55, 10)[..3], [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_radial_gradient_is_bright_at_the_center_and_dark_at_the_edge() {
+        let img = paint(
+            r#"{"width":80,"height":80,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":80,"h":80,"grad":{"k":"r","cx":40,"cy":40,"rx":40,"ry":40,"st":[
+                {"p":0,"c":[255,255,255,255]},{"p":1,"c":[0,0,0,255]}]}}]}"#,
+            80.0,
+            80.0,
+        );
+        assert!(px(&img, 40, 40)[0] > 235);
+        assert!(px(&img, 4, 40)[0] < 40);
+    }
+
+    #[test]
+    fn a_repeating_gradient_repeats_its_stripes() {
+        let img = paint(
+            r#"{"width":80,"height":10,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":80,"h":10,"grad":{"k":"l","angle":90,"rep":true,"st":[
+                {"p":0,"c":[255,0,0,255]},{"p":0.125,"c":[255,0,0,255]},
+                {"p":0.125,"c":[0,0,255,255]},{"p":0.25,"c":[0,0,255,255]}]}}]}"#,
+            80.0,
+            10.0,
+        );
+        // Period is 20px: red then blue, over and over.
+        assert_eq!(px(&img, 5, 5)[..3], [255, 0, 0]);
+        assert_eq!(px(&img, 15, 5)[..3], [0, 0, 255]);
+        assert_eq!(px(&img, 45, 5)[..3], [255, 0, 0]);
+        assert_eq!(px(&img, 55, 5)[..3], [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_small_repeating_tile_fills_the_box() {
+        let img = paint(
+            r#"{"width":40,"height":20,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":40,"h":20,"grad":{"k":"l","angle":90,"tile":[0,0,20,20],"trep":true,"st":[
+                {"p":0,"c":[0,0,0,255]},{"p":1,"c":[255,255,255,255]}]}}]}"#,
+            40.0,
+            20.0,
+        );
+        // The tile restarts dark at x = 20.
+        assert!(px(&img, 2, 10)[0] < 40);
+        assert!(px(&img, 18, 10)[0] > 215);
+        assert!(px(&img, 22, 10)[0] < 40);
+    }
+
+    #[test]
+    fn a_gradient_mask_fades_what_it_covers() {
+        let img = paint(
+            r#"{"width":100,"height":20,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":100,"h":20,"bg":[0,0,0,255],
+               "fx":{"x":0,"y":0,"w":100,"h":20,"mask":{"k":"l","angle":90,"st":[
+                {"p":0,"c":[0,0,0,255]},{"p":1,"c":[0,0,0,0]}]}}}]}"#,
+            100.0,
+            20.0,
+        );
+        assert!(px(&img, 3, 10)[0] < 40, "opaque end stays black");
+        assert!(px(&img, 96, 10)[0] > 215, "clear end shows the page");
+    }
+
+    #[test]
+    fn multiply_blending_darkens_what_is_below() {
+        let img = paint(
+            r#"{"width":40,"height":20,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":40,"h":20,"bg":[200,100,50,255]},
+              {"t":"box","x":0,"y":0,"w":20,"h":20,"bg":[100,100,100,255],
+               "fx":{"x":0,"y":0,"w":20,"h":20,"blend":"multiply"}}]}"#,
+            40.0,
+            20.0,
+        );
+        let blended = px(&img, 10, 10);
+        // 200 * 100 / 255 is about 78.
+        assert!((i32::from(blended[0]) - 78).abs() < 4, "{blended:?}");
+        assert_eq!(px(&img, 30, 10)[..3], [200, 100, 50]);
     }
 }

@@ -5,6 +5,7 @@
 //! lays that scene out as pixels itself ([`paint`]) and draws it into the
 //! terminal. The browser never shows a window and never supplies screenshots.
 
+pub mod fonts;
 pub mod paint;
 pub mod scene;
 pub mod script;

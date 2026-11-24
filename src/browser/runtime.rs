@@ -106,6 +106,15 @@ pub enum EngineCommand {
         /// Element id and cache key, in document order.
         images: Vec<(String, String)>,
     },
+    /// Load style sheets and font files the page's text needs.
+    FetchFonts {
+        /// Rover tab id.
+        tab: String,
+        /// Style sheets the page script could not read.
+        sheets: Vec<String>,
+        /// Font files, as written in `@font-face`.
+        fonts: Vec<String>,
+    },
     /// Update the download directory.
     SetDownloadDir {
         /// Directory.
@@ -183,6 +192,20 @@ pub enum EngineEvent {
         image: Option<Arc<DynamicImage>>,
         /// Why pixels are unavailable.
         error: Option<String>,
+    },
+    /// A style sheet fetched for its `@font-face` rules.
+    SheetReady {
+        /// Address of the sheet.
+        url: String,
+        /// Its text, when it could be read.
+        css: Option<String>,
+    },
+    /// A font file fetched for a page, decoded to plain TrueType or OpenType.
+    FontReady {
+        /// Address of the file.
+        url: String,
+        /// The decoded font, when it could be read.
+        data: Option<Vec<u8>>,
     },
     /// Download progress.
     Download {
@@ -422,6 +445,29 @@ async fn dispatch(
                     },
                 };
                 let _ = events.send(event);
+            }
+        }
+        EngineCommand::FetchFonts { tab, sheets, fonts } => {
+            let target = target_of(tabs, &tab)?;
+            for url in sheets {
+                let css = read_one(adapter, &target, "", &url)
+                    .await
+                    .ok()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                let _ = events.send(EngineEvent::SheetReady { url, css });
+            }
+            for url in fonts {
+                let bytes = read_one(adapter, &target, "", &url).await.ok();
+                let data = match bytes {
+                    Some(bytes) => {
+                        tokio::task::spawn_blocking(move || crate::render::fonts::to_sfnt(&bytes))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => None,
+                };
+                let _ = events.send(EngineEvent::FontReady { url, data });
             }
         }
         EngineCommand::SetDownloadDir { path } => {

@@ -1,5 +1,6 @@
 //! Drawing instructions Rover reads from a page.
 
+use super::fonts::FontRule;
 use crate::interaction::InteractiveKind;
 use serde::Deserialize;
 
@@ -45,15 +46,49 @@ impl Rect {
     }
 }
 
-/// A linear gradient between two colors.
+/// One color stop of a gradient.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Stop {
+    /// Position as a fraction of the gradient line (linear) or radius (radial).
+    pub p: f32,
+    /// Color.
+    pub c: Rgba,
+}
+
+/// A CSS linear or radial gradient with any number of stops.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Gradient {
-    /// CSS angle in degrees. 180 runs top to bottom.
+    /// `l` for linear, `r` for radial.
+    #[serde(default)]
+    pub k: String,
+    /// CSS angle in degrees for a linear gradient. 180 runs top to bottom.
+    #[serde(default)]
     pub angle: f32,
-    /// Start color.
-    pub from: Rgba,
-    /// End color.
-    pub to: Rgba,
+    /// Radial center and radii, in pixels from the tile's top left.
+    #[serde(default)]
+    pub cx: f32,
+    /// Radial center, vertical.
+    #[serde(default)]
+    pub cy: f32,
+    /// Radial horizontal radius.
+    #[serde(default)]
+    pub rx: f32,
+    /// Radial vertical radius.
+    #[serde(default)]
+    pub ry: f32,
+    /// Color stops in order.
+    #[serde(default)]
+    pub st: Vec<Stop>,
+    /// `repeating-linear-gradient` or `repeating-radial-gradient`.
+    #[serde(default)]
+    pub rep: bool,
+    /// Size of one tile in pixels when `background-size` is smaller than the
+    /// box. Empty means the gradient fills the box.
+    #[serde(default)]
+    pub tile: Option<[f32; 4]>,
+    /// The tile repeats across the box.
+    #[serde(default)]
+    pub trep: bool,
 }
 
 /// One thing to paint, in paint order.
@@ -69,7 +104,7 @@ pub enum Item {
         /// Background color.
         #[serde(default)]
         bg: Option<Rgba>,
-        /// Background gradient.
+        /// One background gradient layer.
         #[serde(default)]
         grad: Option<Gradient>,
         /// Corner radius.
@@ -93,6 +128,9 @@ pub enum Item {
         /// Clip rectangle from an ancestor.
         #[serde(default)]
         clip: Option<Rect>,
+        /// Mask and blend mode from an ancestor.
+        #[serde(default)]
+        fx: Option<Effect>,
     },
     /// A run of text on one line.
     #[serde(rename = "text")]
@@ -127,6 +165,9 @@ pub enum Item {
         /// Clip rectangle from an ancestor.
         #[serde(default)]
         clip: Option<Rect>,
+        /// Mask and blend mode from an ancestor.
+        #[serde(default)]
+        fx: Option<Effect>,
     },
     /// A frame from another site. Rover replaces it with that frame's own
     /// items before the scene reaches the painter.
@@ -180,7 +221,24 @@ pub enum Item {
         /// Clip rectangle from an ancestor.
         #[serde(default)]
         clip: Option<Rect>,
+        /// Mask and blend mode from an ancestor.
+        #[serde(default)]
+        fx: Option<Effect>,
     },
+}
+
+/// A gradient mask and blend mode that apply to an element and what it holds.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Effect {
+    /// Area the mask covers.
+    #[serde(flatten)]
+    pub rect: Rect,
+    /// `mask-image` gradient. Only its alpha matters.
+    #[serde(default)]
+    pub mask: Option<Gradient>,
+    /// `mix-blend-mode` keyword, or empty for normal.
+    #[serde(default)]
+    pub blend: String,
 }
 
 /// One outer `box-shadow` layer.
@@ -213,6 +271,12 @@ fn one() -> f32 {
 impl Item {
     /// Move the item by `(dx, dy)` and clip it to `window`.
     pub fn shift(&mut self, dx: f32, dy: f32, window: Rect) {
+        if let Item::Box { fx, .. } | Item::Text { fx, .. } | Item::Image { fx, .. } = self {
+            if let Some(fx) = fx {
+                fx.rect.x += dx;
+                fx.rect.y += dy;
+            }
+        }
         let (rect, clip) = match self {
             Item::Box { rect, clip, .. }
             | Item::Text { rect, clip, .. }
@@ -283,6 +347,12 @@ pub struct Scene {
     /// Page change counter when this scene was read.
     #[serde(default)]
     pub rev: u64,
+    /// `@font-face` rules the page script could read.
+    #[serde(default)]
+    pub fonts: Vec<FontRule>,
+    /// Style sheets the page script could not read.
+    #[serde(default)]
+    pub sheets: Vec<String>,
 }
 
 /// Extra pixels around a changed item for shadows and blur.
@@ -386,6 +456,7 @@ impl Scene {
                 ins: Vec::new(),
                 fl: Vec::new(),
                 clip: Some(window),
+                fx: None,
             });
             for mut inner_item in inner
                 .items

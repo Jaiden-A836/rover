@@ -80,6 +80,7 @@ async fn rover_paints_a_page_from_browser_layout() {
         top: 0.0,
         height: 700.0,
         scale: 1.0,
+        fonts: None,
     })
     .expect("paint");
     let rgba = band.image.to_rgba8();
@@ -471,4 +472,391 @@ async fn cross_origin_frames_are_embedded_in_the_scene() {
         "frame background missing; boxes: {boxes:?}"
     );
     assert!(scene.frames().is_empty());
+}
+
+/// Paints real websites to PNG files for inspection. Run by hand:
+/// `ROVER_SITES="https://example.com https://news.ycombinator.com" ROVER_OUT=/tmp/out \
+///  cargo test --test chromium_live render_sites -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "needs network access; set ROVER_SITES"]
+async fn render_sites() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::paint::{BandRequest, paint_band};
+    use rover::render::scene::{Item, Scene};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let Ok(sites) = std::env::var("ROVER_SITES") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("ROVER_OUT").unwrap_or_else(|_| ".".into()));
+    let _ = std::fs::create_dir_all(&out);
+    let height: f32 = std::env::var("ROVER_HEIGHT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1400.0);
+    let Some(browser) = first_chromium() else {
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    for (n, site) in sites.split_whitespace().enumerate() {
+        let tab = launched.adapter.create_tab(Some(site)).await.expect("tab");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let started = std::time::Instant::now();
+        let text = launched
+            .adapter
+            .page_scene(&tab.target_id, 1100, 800)
+            .await
+            .expect("scene");
+        let read = started.elapsed();
+        let mut scene = Scene::parse(&text).expect("parse");
+        let mut loaded = HashMap::new();
+        for (index, src, _, _) in scene.frames() {
+            if let Ok(Some(inner)) = launched.adapter.frame_scene(&tab.target_id, &src).await {
+                if let Ok(inner) = Scene::parse(&inner) {
+                    loaded.insert(index, inner);
+                }
+            }
+        }
+        scene.embed_frames(loaded);
+        let mut images = HashMap::new();
+        let wanted: Vec<(String, String)> = scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Image { id, src, rect, .. } if rect.y < height => {
+                    Some((id.clone(), src.clone()))
+                }
+                _ => None,
+            })
+            .take(60)
+            .collect();
+        for (id, src) in wanted {
+            if images.contains_key(&src) {
+                continue;
+            }
+            let decoded = if let Some(bytes) = rover::media::data_url_bytes(&src) {
+                rover::media::decode(&bytes).ok()
+            } else if let Ok(bytes) = launched.adapter.read_image(&tab.target_id, &id, &src).await {
+                rover::media::decode(&bytes).ok()
+            } else {
+                None
+            };
+            if let Some(image) = decoded {
+                images.insert(src, Arc::new(image));
+            }
+        }
+        let mut book = rover::render::fonts::FontBook::default();
+        for _ in 0..2 {
+            let plan = book.plan(&scene);
+            for sheet in plan.sheets {
+                let css = launched
+                    .adapter
+                    .read_image(&tab.target_id, "", &sheet)
+                    .await;
+                book.insert_sheet(
+                    &sheet,
+                    css.ok()
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .as_deref(),
+                );
+            }
+            for font in plan.fonts {
+                let data = match launched.adapter.read_image(&tab.target_id, "", &font).await {
+                    Ok(bytes) => rover::render::fonts::to_sfnt(&bytes),
+                    Err(_) => None,
+                };
+                eprintln!("  font {font}: {}", data.as_ref().map_or(0, Vec::len));
+                book.insert_font(&font, data);
+            }
+        }
+        let fonts = book.database(&scene, &rover::render::paint::system_fonts());
+        eprintln!("  web fonts: {}", fonts.is_some());
+        let started = std::time::Instant::now();
+        let band = paint_band(&BandRequest {
+            scene: Arc::new(scene.clone()),
+            images,
+            top: 0.0,
+            height,
+            scale: 1.0,
+            fonts,
+        })
+        .expect("paint");
+        eprintln!(
+            "{site}: {} items, {} hits, page {}x{}, read {read:?}, paint {:?}",
+            scene.items.len(),
+            scene.hits.len(),
+            scene.width,
+            scene.height,
+            started.elapsed()
+        );
+        band.image
+            .save(out.join(format!("site{n}.png")))
+            .expect("save");
+        let _ = launched.adapter.close_tab(&tab.target_id).await;
+    }
+    let _ = launched.adapter.disconnect().await;
+}
+
+/// Gradients, paint layers, hidden content, masks and blend modes as the
+/// browser reports them.
+#[tokio::test]
+async fn scene_reports_gradients_paint_layers_and_hidden_content() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::scene::{Item, Scene};
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    let html = r#"<!DOCTYPE html><html><body style="margin:0">
+      <div style="width:200px;height:50px;background:linear-gradient(to right, rgb(255,0,0) 0%, rgb(0,255,0) 40%, rgb(0,0,255) 100%)"></div>
+      <div style="width:100px;height:100px;background:radial-gradient(circle at 25% 75%, rgb(1,2,3), rgba(0,0,0,0) 80px)"></div>
+      <div style="width:200px;height:20px;background:repeating-linear-gradient(90deg, rgb(9,9,9) 0 5px, rgb(8,8,8) 5px 10px)"></div>
+      <div style="width:100px;height:40px;background:linear-gradient(rgba(10,10,10,.5), rgba(10,10,10,.5)), linear-gradient(rgb(20,20,20), rgb(21,21,21))"></div>
+      <div style="width:60px;height:30px;background:linear-gradient(rgb(30,30,30), rgb(31,31,31)) 0 0 / 20px 30px repeat-x"></div>
+      <div style="position:relative;height:60px">
+        <div style="position:absolute;left:0;top:0;width:40px;height:40px;background:rgb(40,40,40)"></div>
+        <div style="float:left;width:40px;height:40px;background:rgb(41,41,41)"></div>
+        <div style="margin-top:-20px;height:40px;background:rgb(42,42,42)">covered</div>
+      </div>
+      <details><summary>sum</summary><p>HIDDEN BODY</p></details>
+      <div style="width:80px;height:20px;background:rgb(50,50,50);-webkit-mask-image:linear-gradient(to right, black, transparent);mix-blend-mode:multiply">fade</div>
+    </body></html>"#;
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let url = format!("data:text/html,{}", urlencoding::encode(html));
+    let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 600, 600)
+        .await
+        .expect("scene");
+    let _ = launched.adapter.disconnect().await;
+    let scene = Scene::parse(&text).expect("parse");
+
+    let gradients: Vec<_> = scene
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Box { grad: Some(g), .. } => Some(g),
+            _ => None,
+        })
+        .collect();
+    let three = gradients
+        .iter()
+        .find(|g| g.st.len() == 3)
+        .expect("three stops");
+    assert!((three.angle - 90.0).abs() < 0.1);
+    assert!((three.st[1].p - 0.4).abs() < 0.01, "stop position is kept");
+    let radial = gradients.iter().find(|g| g.k == "r").expect("radial");
+    assert!((radial.cx - 25.0).abs() < 0.5 && (radial.cy - 75.0).abs() < 0.5);
+    assert!(
+        (radial.rx - 106.07).abs() < 0.5,
+        "farthest-corner radius {}",
+        radial.rx
+    );
+    assert!(
+        (radial.st[1].p - 80.0 / 106.07).abs() < 0.01,
+        "stop at 80px"
+    );
+    assert_eq!(radial.st[1].c[3], 0);
+    assert_eq!(
+        radial.st[1].c[..3],
+        [1, 2, 3],
+        "a clear stop keeps its neighbor's color"
+    );
+    assert!(
+        gradients.iter().any(|g| g.rep && g.st.len() >= 4),
+        "repeating gradient"
+    );
+    // Two layers: the bottom one is reported first.
+    let layers: Vec<_> = gradients
+        .iter()
+        .filter(|g| {
+            g.st.iter()
+                .any(|s| s.c[..3] == [10, 10, 10] || s.c[..3] == [20, 20, 20])
+        })
+        .collect();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].st[0].c[..3], [20, 20, 20], "bottom layer first");
+    let tiled = gradients
+        .iter()
+        .find(|g| g.tile.is_some())
+        .expect("tiled gradient");
+    assert_eq!(tiled.tile, Some([0.0, 0.0, 20.0, 30.0]));
+    assert!(tiled.trep);
+
+    // Block backgrounds paint first, then floats, then inline content, and a
+    // positioned box paints above all of them.
+    let at = |wanted: [u8; 3]| {
+        scene
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Box { bg: Some(bg), .. } if bg[..3] == wanted))
+            .expect("box")
+    };
+    let (positioned, floated, block) = (at([40, 40, 40]), at([41, 41, 41]), at([42, 42, 42]));
+    assert!(block < floated, "a float paints above block backgrounds");
+    assert!(
+        floated < positioned,
+        "positioned content paints above floats"
+    );
+    let covered = scene
+        .items
+        .iter()
+        .position(|item| matches!(item, Item::Text { s, .. } if s == "covered"))
+        .expect("text");
+    assert!(covered > floated, "inline text paints above the float");
+
+    assert!(
+        !scene
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Text { s, .. } if s.contains("HIDDEN"))),
+        "the body of a closed <details> is not painted"
+    );
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Text { s, .. } if s == "sum"))
+    );
+    assert!(scene.items.iter().any(|item| matches!(
+        item,
+        Item::Box { fx: Some(fx), .. } if fx.mask.is_some() && fx.blend == "multiply"
+    )));
+}
+
+/// `@font-face` rules the page can read come with the scene. Style sheets from
+/// another site are fetched by Rover and parsed there.
+#[tokio::test]
+async fn web_font_rules_come_from_readable_and_foreign_sheets() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::fonts::{FontBook, parse_sheet};
+    use rover::render::scene::Scene;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (kind, body) = if path.starts_with("/x.css") {
+                    (
+                        "text/css",
+                        "@font-face{font-family:'Foreign Face';font-weight:700;src:url(f/foreign.woff2) format('woff2')}"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "text/html",
+                        format!(
+                            "<style>@font-face{{font-family:'Inline Face';font-weight:300 700;src:url(/a.woff2) format('woff2'),url(/a.woff) format('woff')}}</style>\
+                             <link rel=stylesheet href='http://localhost:{port}/x.css'>\
+                             <p style=\"font-family:'Inline Face','Foreign Face',serif\">words</p>"
+                        ),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+    let profile = std::env::temp_dir().join(format!("rover-scene-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let tab = launched
+        .adapter
+        .create_tab(Some(&format!("http://127.0.0.1:{port}/")))
+        .await
+        .expect("tab");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 600, 400)
+        .await
+        .expect("scene");
+    let scene = Scene::parse(&text).expect("parse");
+    let inline = scene
+        .fonts
+        .iter()
+        .find(|rule| rule.family == "Inline Face")
+        .expect("the page's own rule is reported");
+    assert_eq!((inline.lo, inline.hi), (300, 700), "variable weight range");
+    assert_eq!(inline.src.len(), 2);
+    assert_eq!(inline.src[0].0, format!("http://127.0.0.1:{port}/a.woff2"));
+    assert_eq!(scene.sheets, vec![format!("http://localhost:{port}/x.css")]);
+
+    let css = launched
+        .adapter
+        .read_image(&tab.target_id, "", &scene.sheets[0])
+        .await
+        .expect("Rover can fetch a sheet the page cannot read");
+    let _ = launched.adapter.disconnect().await;
+    let css = String::from_utf8(css).expect("text");
+    let rules = parse_sheet(&css, &scene.sheets[0]);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].family, "Foreign Face");
+    assert_eq!(
+        rules[0].src[0].0,
+        format!("http://localhost:{port}/f/foreign.woff2")
+    );
+
+    // The text asks for both families, so both files are planned once the
+    // foreign sheet is known.
+    let mut book = FontBook::default();
+    let plan = book.plan(&scene);
+    assert_eq!(plan.sheets.len(), 1);
+    assert_eq!(plan.fonts, vec![format!("http://127.0.0.1:{port}/a.woff2")]);
+    assert!(book.insert_sheet(&scene.sheets[0], Some(&css)));
+    let more = book.plan(&scene);
+    assert_eq!(
+        more.fonts,
+        vec![format!("http://localhost:{port}/f/foreign.woff2")]
+    );
 }

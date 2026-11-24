@@ -35,7 +35,7 @@ pub fn scene_script() -> &'static str {
     }
     var MAX_ITEMS = 14000, MAX_TEXT = 9000;
     var sx = window.scrollX || 0, sy = window.scrollY || 0;
-    var OX = sx, OY = sy, curKey = [];
+    var OX = sx, OY = sy, curKey = [], curTier = 0, curFx = null;
     var items = [], hits = [], textCount = 0, seq = 0;
     var cv = document.createElement("canvas"); cv.width = 1; cv.height = 1;
     var cx = cv.getContext("2d", { willReadFrequently: true });
@@ -88,23 +88,167 @@ pub fn scene_script() -> &'static str {
     function push(item, z, clip) {
       if (items.length >= MAX_ITEMS) return;
       if (clip) item.clip = clip;
-      item._k = curKey.concat([0, seq++]);
+      if (curFx && item.t !== "frame") item.fx = curFx;
+      item._k = curKey.concat([item.t === "text" ? 0.2 : curTier, seq++]);
       items.push(item);
     }
-    function gradient(bgImage, o) {
-      var m = /(linear|radial)-gradient\(/.exec(bgImage || "");
+    function splitTop(s) {
+      var out = [], depth = 0, start = 0;
+      for (var i = 0; i < s.length; i++) {
+        var ch = s.charCodeAt(i);
+        if (ch === 40) depth++;
+        else if (ch === 41) depth--;
+        else if (ch === 44 && depth === 0) { out.push(s.slice(start, i).trim()); start = i + 1; }
+      }
+      out.push(s.slice(start).trim());
+      return out;
+    }
+    function spot(token, total, axis) {
+      var m = /^(-?[\d.]+)(%|px)?$/.exec(token);
       if (!m) return null;
-      var colors = bgImage.match(/rgba?\([^)]*\)/g);
-      if (!colors || colors.length < 1) return null;
-      var angle = 180;
-      var a = /(-?[\d.]+)deg/.exec(bgImage);
-      if (a) angle = parseFloat(a[1]);
-      else if (/to right/.test(bgImage)) angle = 90;
-      else if (/to left/.test(bgImage)) angle = 270;
-      else if (/to top/.test(bgImage)) angle = 0;
-      var from = col(colors[0]), to = col(colors[colors.length - 1]);
-      if (!from || !to) return null;
-      return { angle: angle, from: fade(from, o), to: fade(to, o) };
+      var v = parseFloat(m[1]);
+      return m[2] === "%" ? v / 100 : (m[2] === "px" || !m[2] ? v / Math.max(1e-4, total) : null);
+    }
+    function place(word, size) {
+      if (word === "left" || word === "top") return 0;
+      if (word === "right" || word === "bottom") return size;
+      if (word === "center") return size / 2;
+      var m = /^(-?[\d.]+)(%|px)?$/.exec(word);
+      if (!m) return size / 2;
+      return m[2] === "%" ? size * parseFloat(m[1]) / 100 : parseFloat(m[1]);
+    }
+    // One gradient function laid out in a tile of w by h pixels.
+    function gradientOf(layer, w, h, o) {
+      var m = /^(repeating-)?(linear|radial)-gradient\(([\s\S]*)\)$/.exec(layer);
+      if (!m) return null;
+      var radial = m[2] === "radial", args = splitTop(m[3]), cfg = "";
+      if (args.length && !/^(rgba?|hsla?|color|#)/.test(args[0])) {
+        if (radial ? /circle|ellipse|closest|farthest|\bat\b|^[\d.]/.test(args[0]) : /^(to |-?[\d.]+(deg|rad|turn|grad))/.test(args[0])) cfg = args.shift();
+      }
+      var g = { k: radial ? "r" : "l", angle: 180, st: [], rep: !!m[1] };
+      var length = 1;
+      if (!radial) {
+        var a = /^(-?[\d.]+)(deg|rad|turn|grad)/.exec(cfg);
+        if (a) {
+          var v = parseFloat(a[1]);
+          g.angle = a[2] === "rad" ? v * 180 / Math.PI : (a[2] === "turn" ? v * 360 : (a[2] === "grad" ? v * 0.9 : v));
+        } else if (/^to /.test(cfg)) {
+          var top = /top/.test(cfg), bottom = /bottom/.test(cfg), left = /left/.test(cfg), right = /right/.test(cfg);
+          var t = Math.atan2(h, w) * 180 / Math.PI;
+          if (top && right) g.angle = t;
+          else if (top && left) g.angle = -t;
+          else if (bottom && right) g.angle = 180 - t;
+          else if (bottom && left) g.angle = 180 + t;
+          else if (right) g.angle = 90;
+          else if (left) g.angle = 270;
+          else if (top) g.angle = 0;
+          else g.angle = 180;
+        }
+        var rad = g.angle * Math.PI / 180;
+        length = Math.abs(w * Math.sin(rad)) + Math.abs(h * Math.cos(rad));
+      } else {
+        var at = /\bat\s+(.*)$/.exec(cfg), head = at ? cfg.slice(0, at.index) : cfg;
+        var cx = w / 2, cy = h / 2;
+        if (at) {
+          var pp = at[1].trim().split(/\s+/);
+          if (pp.length === 1) {
+            if (pp[0] === "top" || pp[0] === "bottom") { cy = place(pp[0], h); }
+            else cx = place(pp[0], w);
+          } else if (pp.length >= 2) {
+            var first = pp[0], second = pp[1];
+            if (first === "top" || first === "bottom" || second === "left" || second === "right") { var tmp = first; first = second; second = tmp; }
+            cx = place(first, w); cy = place(second, h);
+          }
+        }
+        var dl = cx, dr = w - cx, dt = cy, db = h - cy;
+        var circle = /circle/.test(head);
+        var nums = head.match(/-?[\d.]+(?:px|%)?/g) || [];
+        var rx, ry;
+        if (nums.length) {
+          var lens = nums.map(function(n, i) { return /%$/.test(n) ? parseFloat(n) / 100 * (i === 0 ? w : h) : parseFloat(n); });
+          rx = lens[0]; ry = lens.length > 1 ? lens[1] : lens[0];
+        } else {
+          var mode = (/(closest|farthest)-(side|corner)/.exec(head) || [0, "farthest", "corner"]);
+          var far = mode[1] === "farthest";
+          var sx = far ? Math.max(dl, dr) : Math.min(dl, dr), sy = far ? Math.max(dt, db) : Math.min(dt, db);
+          if (mode[2] === "side") {
+            if (circle) { rx = ry = far ? Math.max(sx, sy) : Math.min(sx, sy); } else { rx = sx; ry = sy; }
+          } else if (circle) {
+            rx = ry = Math.sqrt(sx * sx + sy * sy);
+          } else { rx = sx * Math.SQRT2; ry = sy * Math.SQRT2; }
+        }
+        g.cx = cx; g.cy = cy; g.rx = Math.max(0.01, rx); g.ry = Math.max(0.01, ry);
+        length = g.rx;
+      }
+      var stops = [];
+      for (var i = 0; i < args.length; i++) {
+        var sm = /^((?:rgba?|hsla?|color|lab|lch|oklab|oklch)\([^)]*\)|#[0-9a-fA-F]+|[a-zA-Z]+)\s*(.*)$/.exec(args[i]);
+        if (!sm) continue;
+        var c = col(sm[1]);
+        if (!c) continue;
+        c = fade(c, o);
+        var ps = sm[2] ? sm[2].trim().split(/\s+/) : [];
+        if (!ps.length) stops.push({ p: null, c: c });
+        for (var j = 0; j < ps.length && j < 2; j++) stops.push({ p: spot(ps[j], length), c: c });
+      }
+      if (stops.length < 1) return null;
+      if (stops.length === 1) stops.push({ p: null, c: stops[0].c });
+      if (stops[0].p === null) stops[0].p = 0;
+      if (stops[stops.length - 1].p === null) stops[stops.length - 1].p = 1;
+      var prev = stops[0].p;
+      for (var k = 1; k < stops.length; k++) {
+        if (stops[k].p !== null) { if (stops[k].p < prev) stops[k].p = prev; prev = stops[k].p; }
+      }
+      for (var s0 = 0; s0 < stops.length; s0++) {
+        if (stops[s0].p !== null) continue;
+        var e = s0; while (stops[e].p === null) e++;
+        var lo = stops[s0 - 1].p, hi = stops[e].p;
+        for (var q = s0; q < e; q++) stops[q].p = lo + (hi - lo) * (q - s0 + 1) / (e - s0 + 1);
+        s0 = e;
+      }
+      // Colors blend with their alpha premultiplied in CSS. A fully clear stop
+      // takes its neighbor's color so a fade to "transparent" stays clean.
+      for (var z = 0; z < stops.length; z++) {
+        if (stops[z].c[3] !== 0) continue;
+        var near = z > 0 && stops[z - 1].c[3] !== 0 ? stops[z - 1].c : (z + 1 < stops.length && stops[z + 1].c[3] !== 0 ? stops[z + 1].c : null);
+        if (near) stops[z].c = [near[0], near[1], near[2], 0];
+      }
+      g.st = stops;
+      return g;
+    }
+    // Every gradient layer of a background, bottom layer first, each with the
+    // tile that background-size and background-position give it.
+    function gradientLayers(cs, rect, o) {
+      var image = cs.backgroundImage;
+      if (!image || image === "none" || image.indexOf("gradient(") < 0) return [];
+      var layers = splitTop(image), sizes = splitTop(cs.backgroundSize || "auto"), poss = splitTop(cs.backgroundPosition || "0% 0%"), reps = splitTop(cs.backgroundRepeat || "repeat");
+      var out = [];
+      for (var i = layers.length - 1; i >= 0; i--) {
+        if (layers[i].indexOf("gradient(") < 0) continue;
+        var size = sizes[i % sizes.length], tile = null, w = rect.w, h = rect.h;
+        var tx = 0, ty = 0;
+        if (size && !/^(auto|auto auto|cover|contain)$/.test(size)) {
+          var p = lenPair(size);
+          if (p) {
+            w = p[0][1] === 2 ? rect.w * p[0][0] / 100 : (p[0][1] === 1 ? p[0][0] : rect.w);
+            h = p[1][1] === 2 ? rect.h * p[1][0] / 100 : (p[1][1] === 1 ? p[1][0] : rect.h);
+          }
+        }
+        var rep = repeatOf(reps[i % reps.length]);
+        if (Math.abs(w - rect.w) > 0.5 || Math.abs(h - rect.h) > 0.5) {
+          var pos = position2(poss[i % poss.length]);
+          tx = pos ? (pos[0][1] ? (rect.w - w) * pos[0][0] / 100 : pos[0][0]) : 0;
+          ty = pos ? (pos[1][1] ? (rect.h - h) * pos[1][0] / 100 : pos[1][0]) : 0;
+          tile = [tx, ty, w, h];
+        }
+        var g = gradientOf(layers[i], w, h, o);
+        if (!g) continue;
+        g.i = i;
+        if (tile) { g.tile = tile; g.trep = rep !== "no-repeat"; }
+        out.push(g);
+        if (out.length >= 6) break;
+      }
+      return out;
     }
     function shadows(value, o, text, inset) {
       if (!value || value === "none") return [];
@@ -270,9 +414,9 @@ pub fn scene_script() -> &'static str {
       }
     }
     function walk(el, clip, o, z) {
-      var prev = curKey;
+      var prev = curKey, prevFx = curFx;
       walkEl(el, clip, o, z);
-      curKey = prev;
+      curKey = prev; curFx = prevFx;
     }
     var frameDepth = 0;
     function walkFrame(el, rect, clip, o, z) {
@@ -318,9 +462,26 @@ pub fn scene_script() -> &'static str {
       var flexItem = el.parentElement && /flex|grid/.test((el.ownerDocument.defaultView || window).getComputedStyle(el.parentElement).display);
       var creates = positioned || (flexItem && zi !== null) || eo < 1 || (cs.transform && cs.transform !== "none") ||
         (cs.filter && cs.filter !== "none") || cs.isolation === "isolate" || (cs.mixBlendMode && cs.mixBlendMode !== "normal");
-      if (creates) {
-        var cz = ((positioned || flexItem) && zi !== null && zi !== 0) ? zi : 0.5;
+      // CSS paints a stacking context in layers: block backgrounds, floats,
+      // then inline content. Floats, inline-blocks and flex items paint as
+      // one unit in their own layer.
+      var floated = !positioned && cs.cssFloat && cs.cssFloat !== "none";
+      var atomic = !positioned && (/^inline-/.test(cs.display) || flexItem);
+      if (creates || floated || atomic) {
+        var cz = ((positioned || flexItem) && zi !== null && zi !== 0) ? zi : (positioned || creates ? 0.5 : (floated ? 0.1 : 0.2));
         curKey = curKey.concat([cz, seq++]);
+      }
+      curTier = /^(block|flex|grid|list-item|table|table-.*|flow-root)$/.test(cs.display) ? 0 : 0.2;
+      var blendMode = cs.mixBlendMode && cs.mixBlendMode !== "normal" ? cs.mixBlendMode : "";
+      var maskText = (cs.webkitMaskImage && cs.webkitMaskImage !== "none") ? cs.webkitMaskImage : (cs.maskImage || "none");
+      var maskGrad = hasBox && maskText.indexOf("gradient(") >= 0 ? gradientOf(splitTop(maskText)[0], rect.w, rect.h, 1) : null;
+      if (maskGrad || blendMode) {
+        var prevFx = curFx;
+        curFx = { x: rect.x, y: rect.y, w: rect.w, h: rect.h, mask: maskGrad, blend: blendMode };
+        if (prevFx) {
+          if (!maskGrad) { curFx.mask = prevFx.mask; curFx.x = prevFx.x; curFx.y = prevFx.y; curFx.w = prevFx.w; curFx.h = prevFx.h; }
+          if (!blendMode) curFx.blend = prevFx.blend;
+        }
       }
       var maskValue = (cs.webkitMaskImage && cs.webkitMaskImage !== "none") ? cs.webkitMaskImage : (cs.maskImage || "none");
       var maskUrl = urlOf(maskValue);
@@ -339,7 +500,6 @@ pub fn scene_script() -> &'static str {
       } else if (visible && hasBox) {
         var bg = fade(col(cs.backgroundColor), eo);
         var bgImage = cs.backgroundImage;
-        var grad = bgImage && bgImage !== "none" ? gradient(bgImage, eo) : null;
         var bw = [px(cs.borderTopWidth), px(cs.borderRightWidth), px(cs.borderBottomWidth), px(cs.borderLeftWidth)];
         var bs = [cs.borderTopStyle, cs.borderRightStyle, cs.borderBottomStyle, cs.borderLeftStyle];
         for (var i = 0; i < 4; i++) if (bs[i] === "none" || bs[i] === "hidden") bw[i] = 0;
@@ -348,20 +508,33 @@ pub fn scene_script() -> &'static str {
         var hasBorder = bw[0] + bw[1] + bw[2] + bw[3] > 0;
         var radius = Math.max(px(cs.borderTopLeftRadius), px(cs.borderTopRightRadius));
         var sh = shadows(cs.boxShadow, eo), ins = shadows(cs.boxShadow, eo, false, true), fl = filters(cs.filter);
-        if ((bg && bg[3] > 0) || grad || hasBorder || sh.length || ins.length) {
+        if ((bg && bg[3] > 0) || hasBorder || sh.length || ins.length) {
           push({ t: "box", x: rect.x, y: rect.y, w: rect.w, h: rect.h, bg: bg && bg[3] > 0 ? bg : null,
-                 grad: grad, r: radius, bw: bw, bc: bc, sh: sh, ins: ins, fl: fl }, ez, clip);
+                 r: radius, bw: bw, bc: bc, sh: sh, ins: ins, fl: fl }, ez, clip);
         }
+        var pad = { x: rect.x + bw[3], y: rect.y + bw[0], w: Math.max(0, rect.w - bw[1] - bw[3]), h: Math.max(0, rect.h - bw[0] - bw[2]) };
+        var grads = gradientLayers(cs, pad, eo);
         var bgUrl = urlOf(bgImage);
+        var urlAt = bgUrl ? splitTop(bgImage).findIndex(function(l) { return l.indexOf("url(") === 0; }) : -1;
+        function pushGradients(above) {
+          for (var gi = 0; gi < grads.length; gi++) {
+            if ((urlAt >= 0 && grads[gi].i < urlAt) !== above) continue;
+            push({ t: "box", x: pad.x, y: pad.y, w: pad.w, h: pad.h, grad: grads[gi], r: radius, bw: [0, 0, 0, 0], fl: fl }, ez, clip);
+          }
+        }
+        pushGradients(false);
         if (bgUrl && tag !== "IMG") {
           el.setAttribute("data-rover-bg", bgUrl);
-          var size = cs.backgroundSize.split(",")[0].trim();
+          var ui = Math.max(0, urlAt);
+          var sizes = splitTop(cs.backgroundSize || "auto"), poss = splitTop(cs.backgroundPosition || "0% 0%"), reps = splitTop(cs.backgroundRepeat || "repeat");
+          var size = sizes[ui % sizes.length];
           var explicit = !/^(auto|auto auto|cover|contain)$/.test(size) ? lenPair(size) : null;
           push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: bgUrl,
                  fit: size === "cover" ? "cover" : (size === "contain" ? "contain" : (explicit ? "size" : "none")),
-                 sz: explicit, pos: position2(cs.backgroundPosition.split(",")[0]), rep: repeatOf(cs.backgroundRepeat),
+                 sz: explicit, pos: position2(poss[ui % poss.length]), rep: repeatOf(reps[ui % reps.length]),
                  r: radius, o: eo, fl: fl }, ez, clip);
         }
+        pushGradients(true);
         if (tag === "IMG") {
           if (el.loading === "lazy" && !el.complete) { try { el.loading = "eager"; } catch (e) {} }
           var src = el.currentSrc || el.src || "";
@@ -391,7 +564,20 @@ pub fn scene_script() -> &'static str {
             if (url.length < 600000) push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: url, fit: "fill", o: eo }, ez, clip);
           } catch (e) {}
         } else if (tag === "VIDEO") {
-          if (el.poster) push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: el.poster, fit: "contain", o: eo }, ez, clip);
+          // The poster, or else the frame the video is showing, when the page
+          // lets script read it.
+          var vsrc = el.poster || "";
+          if (!vsrc && el.readyState >= 2 && el.videoWidth > 0) {
+            try {
+              var vk = Math.min(1, 640 / el.videoWidth), vc = document.createElement("canvas");
+              vc.width = Math.max(1, Math.round(el.videoWidth * vk)); vc.height = Math.max(1, Math.round(el.videoHeight * vk));
+              vc.getContext("2d").drawImage(el, 0, 0, vc.width, vc.height);
+              var vu = vc.toDataURL("image/jpeg", 0.72);
+              if (vu.length < 400000) vsrc = vu;
+            } catch (e) {}
+          }
+          if (vsrc) push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: vsrc,
+                           fit: cs.objectFit === "cover" ? "cover" : (cs.objectFit === "fill" ? "fill" : "contain"), pos: position2(cs.objectPosition), o: eo }, ez, clip);
         } else if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
           control(el, cs, rect, eo, ez, clip);
         }
@@ -403,10 +589,15 @@ pub fn scene_script() -> &'static str {
       }
       if (tag === "IFRAME" && hasBox && visible) { walkFrame(el, rect, childClip, eo, ez); return; }
       if (tag === "IFRAME" || tag === "OBJECT" || tag === "EMBED" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" && false) return;
+      // A closed <details> and content-visibility:hidden keep their boxes but
+      // never paint them.
+      var closed = tag === "DETAILS" && !el.open;
+      if (cs.contentVisibility === "hidden") return;
       for (var n = el.firstChild; n; n = n.nextSibling) {
         if (n.nodeType === 3) {
-          if (visible) textRuns(n, cs, eo, ez, childClip);
+          if (visible && !closed) textRuns(n, cs, eo, ez, childClip);
         } else if (n.nodeType === 1) {
+          if (closed && n.tagName !== "SUMMARY") continue;
           walk(n, childClip, eo, ez);
         }
       }
@@ -434,9 +625,53 @@ pub fn scene_script() -> &'static str {
       return ka.length - kb.length;
     });
     for (var q = 0; q < items.length; q++) delete items[q]._k;
+    // @font-face rules from style sheets this page may read, and the address of
+    // each sheet it may not. Rover fetches those itself.
+    var fontRules = [], sheetUrls = [];
+    function weightsOf(v) {
+      var w = String(v || "400").trim().split(/\s+/).map(function(x) { return x === "bold" ? 700 : (x === "normal" ? 400 : (parseFloat(x) || 400)); });
+      return [Math.min.apply(null, w), Math.max.apply(null, w)];
+    }
+    function latinIn(range) {
+      if (!range) return true;
+      return range.split(",").some(function(r) {
+        var m = /U\+([0-9a-f?]+)(?:-([0-9a-f]+))?/i.exec(r);
+        if (!m) return false;
+        var lo = parseInt(m[1].replace(/\?/g, "0"), 16), hi = m[2] ? parseInt(m[2], 16) : parseInt(m[1].replace(/\?/g, "f"), 16);
+        return lo <= 0x41 && hi >= 0x41;
+      });
+    }
+    function collectRules(list, base, depth) {
+      for (var i = 0; i < list.length && fontRules.length < 160; i++) {
+        var r = list[i];
+        if (r.type === 5) {
+          var st = r.style, fam = (st.getPropertyValue("font-family") || "").replace(/^["'\s]+|["'\s]+$/g, "");
+          var src = st.getPropertyValue("src") || "", srcs = [], re = /url\(\s*(["']?)(.*?)\1\s*\)(?:\s*format\(\s*(["']?)(.*?)\3\s*\))?/g, m;
+          while ((m = re.exec(src)) !== null) {
+            try { srcs.push([/^data:/.test(m[2]) ? m[2] : new URL(m[2], base).href, m[4] || ""]); } catch (e) {}
+          }
+          if (fam && srcs.length) {
+            var wr = weightsOf(st.getPropertyValue("font-weight"));
+            fontRules.push({ family: fam, lo: wr[0], hi: wr[1], it: /^(italic|oblique)/.test(st.getPropertyValue("font-style") || ""),
+                             src: srcs, latin: latinIn(st.getPropertyValue("unicode-range")) });
+          }
+        } else if (r.type === 3 && r.styleSheet && depth < 4) {
+          collectSheet(r.styleSheet, depth + 1);
+        } else if (r.cssRules && depth < 6) {
+          collectRules(r.cssRules, base, depth + 1);
+        }
+      }
+    }
+    function collectSheet(sheet, depth) {
+      var rules;
+      try { rules = sheet.cssRules; } catch (e) { rules = null; }
+      if (!rules) { if (sheet.href && sheetUrls.length < 24 && sheetUrls.indexOf(sheet.href) < 0) sheetUrls.push(sheet.href); return; }
+      collectRules(rules, sheet.href || document.baseURI, depth);
+    }
+    try { for (var si = 0; si < document.styleSheets.length && si < 80; si++) collectSheet(document.styleSheets[si], 0); } catch (e) {}
     var width = Math.max(1, window.innerWidth || root.clientWidth || 1);
     var height = Math.max(root.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0);
-    return JSON.stringify({ width: width, height: height, bg: bgEl, rev: window.__roverRev || 0, items: items, hits: hits });
+    return JSON.stringify({ width: width, height: height, bg: bgEl, rev: window.__roverRev || 0, items: items, hits: hits, fonts: fontRules, sheets: sheetUrls });
   } catch (e) {
     return JSON.stringify({ width: 0, height: 0, items: [], error: String(e) });
   }

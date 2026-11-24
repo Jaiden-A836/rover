@@ -193,6 +193,7 @@ pub struct App {
     pub caps: TerminalCaps,
     /// Decoded page images.
     pub(crate) images: ImageCache,
+    fonts: crate::render::fonts::FontBook,
     /// Active terminal graphics protocol.
     pub(crate) graphics: crate::ui::graphics::Graphics,
     /// Content width from the last frame.
@@ -325,6 +326,7 @@ impl App {
             tab_scroll: 0,
             caps,
             images: ImageCache::default(),
+            fonts: crate::render::fonts::FontBook::default(),
             graphics: crate::ui::graphics::Graphics::text(),
             content_width: 80,
             content_height: 24,
@@ -863,6 +865,17 @@ impl App {
             EngineEvent::Scene { tab, scene } => self.install_scene(tab, *scene),
             EngineEvent::Probe { tab, rev, quiet } => self.on_probe(&tab, rev, quiet),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
+            EngineEvent::SheetReady { url, css } => {
+                if self.fonts.insert_sheet(&url, css.as_deref()) {
+                    self.request_fonts();
+                }
+            }
+            EngineEvent::FontReady { url, data } => {
+                if self.fonts.insert_font(&url, data) {
+                    // Every glyph on the page may change shape.
+                    self.mark_full();
+                }
+            }
             EngineEvent::Download { update } => {
                 self.downloads.upsert(update);
                 let _ = self.store.save_downloads(&self.downloads);
@@ -2345,6 +2358,14 @@ impl App {
     fn install_scene(&mut self, id: String, scene: Scene) {
         self.scene_busy = false;
         self.scene_at = Instant::now();
+        let plan = self.fonts.plan(&scene);
+        if !plan.sheets.is_empty() || !plan.fonts.is_empty() {
+            self.send(EngineCommand::FetchFonts {
+                tab: id.clone(),
+                sheets: plan.sheets,
+                fonts: plan.fonts,
+            });
+        }
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
@@ -2416,6 +2437,25 @@ impl App {
                 }
                 self.status = message;
             }
+        }
+    }
+
+    /// Ask for fonts the current page needs now that more is known about it.
+    fn request_fonts(&mut self) {
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        let Some(scene) = tab.scene.clone() else {
+            return;
+        };
+        let id = tab.id.clone();
+        let plan = self.fonts.plan(&scene);
+        if !plan.sheets.is_empty() || !plan.fonts.is_empty() {
+            self.send(EngineCommand::FetchFonts {
+                tab: id,
+                sheets: plan.sheets,
+                fonts: plan.fonts,
+            });
         }
     }
 
@@ -2561,6 +2601,7 @@ impl App {
             top,
             height,
             scale: geom.scale,
+            fonts: self.fonts.database(&scene, &paint::system_fonts()),
         };
         let id = tab.id.clone();
         let tx = self.raster_tx.clone();
@@ -2571,7 +2612,7 @@ impl App {
         tokio::task::spawn_blocking(move || {
             let result = match patch {
                 Some((span, band)) => {
-                    paint::patch_band(&band, &request.scene, request.images, span)
+                    paint::patch_band(&band, &request.scene, request.images, span, request.fonts)
                 }
                 None => paint::paint_band(&request),
             };

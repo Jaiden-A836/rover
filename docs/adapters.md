@@ -35,6 +35,8 @@ Chromium-family browsers use the Chrome DevTools Protocol. Rover opens `http://1
 
 Firefox uses WebDriver BiDi on `ws://127.0.0.1:<port>/session`. Rover does not start GeckoDriver. `remote.active-protocols` is set to BiDi in a dedicated profile. If `session.new` fails, the adapter returns that error.
 
+Safari uses classic WebDriver through `/usr/bin/safaridriver -p <port>` on loopback (`src/browser/protocols/webdriver.rs`, `src/browser/adapters/safari.rs`). Safari has no headless mode, no download events and no screenshot support in this adapter. Windows are tabs, so each command first switches to the tab it targets. A refused session returns the steps in `SAFARI_SETUP`.
+
 Do not report a capability because a specification mentions it. Report it when this adapter handles the response.
 
 ## Reading in bulk

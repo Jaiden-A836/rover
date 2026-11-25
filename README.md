@@ -8,6 +8,7 @@ Rover does not implement HTML, CSS, or JavaScript. It controls a browser you cho
 
 - Terminal interface with keyboard and mouse support.
 - Rover paints pages itself: backgrounds, borders, rounded corners, gradients, fonts, text, and images, then shows them with Kitty, iTerm2, or Sixel graphics. Terminals without those protocols get the page as text. `f2` switches between the two.
+- Type into page fields live: click a field, or select it and press `enter`, then type. Keys, Tab, Backspace, arrows, shortcuts and pasted text go to the page as real key events.
 - Click links, buttons, and fields on the drawn page. `j`/`k` move between them, `enter` activates, and the wheel scrolls.
 - Tabs, location bar, search, back, forward, reload, and stop.
 - Local bookmarks, history, and download records.
@@ -82,7 +83,38 @@ The adapter guide is [docs/adapters.md](docs/adapters.md).
 ## Requirements
 
 - Rust 1.86 or newer.
-- A Chromium-family browser or Firefox.
+- A Chromium-family browser (Chrome, Brave, Edge, Vivaldi, Opera, Chromium), Firefox, or Safari on macOS.
+
+## Browsers
+
+Rover finds these when they are installed in the usual place, and `--list-browsers` shows what it found. Add others from the Browsers screen with `a`.
+
+| Browser | Control | Checked here |
+| --- | --- | --- |
+| Chrome, Brave, Edge, Vivaldi | DevTools protocol | macOS: opened a page, painted it, typed into fields |
+| Firefox | WebDriver BiDi | macOS: opened a page, painted it, typed into fields |
+| Opera, Chrome Beta, Edge Beta, Firefox Developer Edition, Firefox Nightly | same as the family | Looked up, not run |
+| Safari | `safaridriver` (WebDriver) | Not run: unit tests only. A live session needs the one-time setup below |
+| DuckDuckGo browser | none | Not supported: it has no remote control interface |
+
+Windows and Linux are not checked. Vivaldi can take 15 to 20 seconds to start the first time.
+
+### Safari
+
+Apple only lets a program drive Safari after you allow it once. Without that, launching Safari from Rover stops with these same steps.
+
+1. Open Safari, then Safari > Settings > Developer, and tick "Allow remote automation". On older macOS, tick "Show features for web developers" in Settings > Advanced, then use Develop > Allow Remote Automation.
+2. In a terminal run `sudo safaridriver --enable` and enter your password. This is needed once.
+3. Start Rover with `rover --browser safari`, or choose Safari on the Browsers screen.
+
+Things to know:
+
+- Safari opens its own window while Rover controls it, and it cannot run without one.
+- Only one automation session runs at a time. Quit other tools that drive Safari first.
+- Rover uses a clean automation window. Your Safari logins and history are not used.
+- Downloads and screenshots are not available through Safari.
+- Safari updates with macOS.
+- `rover --browser safari --check-browser` tests the setup.
 
 ## Install
 
@@ -167,6 +199,10 @@ In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits
 
 `ctrl+u` clears a prompt. Rover does not copy password fields.
 
+### Typing in a page
+
+Click a text field, text area or editable area, or select it with `j`/`k` and press `enter`. The status line says "Keys go to the page". Keys then go to the page as real key presses: letters, `backspace`, `delete`, arrows, `home`/`end`, `tab`/`shift+tab` to move between fields, `enter` to submit, and `ctrl+a`/`ctrl+z` style shortcuts. Pasting in the terminal inserts the text. `esc` stops typing and removes the focus. `ctrl+l`, `ctrl+t`, `ctrl+w`, `ctrl+tab` and `f5` still work as browser shortcuts. Drop-down lists still open a one-line prompt. Password text goes straight to the browser and is never stored or logged. Checked live on Chromium family only; Firefox uses the same code through WebDriver BiDi but was not run, and Windows and Linux are untested.
+
 ## Mouse
 
 Click the navigation controls, the location field, the browser name, a tab, a link, a settings row, or a browser row. Middle click or right click opens a link in a new tab. Right click a tab, or click its `x`, to close it. Click the sidebar heading to close the sidebar. Click `? help` for help.
@@ -227,7 +263,7 @@ cargo build --release
 
 ## Limitations
 
-- Rover does not ship a browser. It needs an installed Chromium-family browser or Firefox to run the page's HTML, CSS and JavaScript headlessly. Rover paints the result itself.
+- Rover does not ship a browser. It needs an installed Chromium-family browser, Firefox or Safari to run the page's HTML, CSS and JavaScript headlessly. Rover paints the result itself.
 - Supported painting: backgrounds, linear and radial gradients (any number of stops, repeating, several layers, `background-size` tiles), borders, rounded corners, outer and inset box shadows, text with text shadows, images (including lazy-loaded ones) with `object-position`, background position, size and repeat, inline SVG (with the symbols and gradients it refers to), canvas, a video's poster or current frame, form controls, same-origin and cross-origin iframes, `mask-image` (an image URL painted in the element's color, or a gradient that fades the element), `mix-blend-mode`, and the CSS filters blur, grayscale, brightness, contrast, invert and saturate on boxes and images. Closed `<details>` and `content-visibility: hidden` content are skipped like a browser skips them.
 - Web fonts: Rover reads each page's `@font-face` rules, fetches the files its text uses through the headless browser (WOFF2, WOFF, TrueType and OpenType), and paints with them. Style sheets the page cannot read from script are fetched and parsed by Rover. Only the Latin subset of a family is used, so other scripts fall back to system fonts, as do fonts Rover cannot draw (older EOT files, and variable-component `VARC` fonts). Text is also fitted to the width the browser measured for each line, so a missing font changes letter shapes but not where lines and links sit.
 - Cross-origin iframes are read from the browser's own frame target (Chromium family only). Their content is drawn, but links, fields and buttons inside them cannot be clicked from Rover. Web fonts also need the Chromium family.

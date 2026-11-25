@@ -5,6 +5,8 @@
 pub mod bidi;
 pub mod cdp;
 pub mod http;
+pub mod input;
+pub mod webdriver;
 pub mod ws;
 
 use serde_json::Value;

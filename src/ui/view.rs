@@ -1016,8 +1016,9 @@ fn draw_rendered(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) ->
         }
     }
     // Kitty: the band was sent once; scrolling picks which rows of it show.
-    // The selection ring is drawn as plain cells over the image.
-    if app.graphics.reuses_bands() {
+    // Cells cannot be changed inside a Kitty image without breaking the rest
+    // of its row, so a selection ring is cut into the pixels instead, below.
+    if app.graphics.reuses_bands() && outline.is_none() {
         let row = vh / f32::from(area.height);
         let first = ((view_y - band.top) / row).round();
         let total = (band.height / row).round();

@@ -1324,3 +1324,70 @@ async fn pictures_are_served_from_the_disk_cache() {
     );
     let _ = std::fs::remove_dir_all(&profile);
 }
+
+#[tokio::test]
+async fn typing_reaches_a_page_field_as_real_key_events() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::interaction::{InputEvent, Key, PageKey};
+
+    let Some(browser) = first_chromium() else {
+        eprintln!("skipping live browser test: no Chromium-family browser is installed");
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("rover-typing-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let html = r#"<!DOCTYPE html><html><body style="margin:0">
+      <input id="f" style="position:absolute;left:10px;top:10px;width:300px;height:30px">
+      <script>
+        var f = document.getElementById('f'), trusted = true;
+        f.addEventListener('keydown', function(e) { trusted = trusted && e.isTrusted; });
+        function show() { document.title = 'v=' + f.value + ' trusted=' + trusted; }
+        f.addEventListener('input', show);
+      </script></body></html>"#;
+    let url = format!("data:text/html,{}", urlencoding::encode(html));
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
+    let target = tab.target_id.clone();
+
+    let click = InputEvent::Click { x: 50, y: 25 };
+    let outcome = launched
+        .adapter
+        .input(&target, &click)
+        .await
+        .expect("click");
+    assert!(outcome.editable, "the click should focus the field");
+    launched
+        .adapter
+        .input(&target, &InputEvent::Text("hello".into()))
+        .await
+        .expect("text");
+    launched
+        .adapter
+        .input(&target, &InputEvent::Key(PageKey::plain(Key::Backspace)))
+        .await
+        .expect("backspace");
+    launched
+        .adapter
+        .input(&target, &InputEvent::Text("p!".into()))
+        .await
+        .expect("more text");
+    let state = launched.adapter.page_state(&target).await.expect("state");
+    assert_eq!(state.title, "v=hellp! trusted=true");
+
+    let blur = launched
+        .adapter
+        .input(&target, &InputEvent::Blur)
+        .await
+        .expect("blur");
+    assert!(!blur.focused, "blur should remove the focus");
+    let _ = launched.adapter.disconnect().await;
+    let _ = std::fs::remove_dir_all(profile);
+}

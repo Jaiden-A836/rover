@@ -10,6 +10,7 @@ use crate::browser::process::{ManagedProcess, chromium_args, free_loopback_port,
 use crate::browser::profile::remove_private_profile;
 use crate::browser::protocols::cdp;
 use crate::browser::protocols::http;
+use crate::browser::protocols::input;
 use crate::browser::protocols::ws::WsClient;
 use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
 use crate::content::PageContent;
@@ -19,7 +20,9 @@ use crate::content::extract::{
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::{
-    Interaction, activation_script, scroll_script, set_value_script, state_script, submit_script,
+    InputEvent, InputOutcome, Interaction, activation_script, blur_script, focus_element_script,
+    focus_script, parse_viewport_point, scroll_script, select_step_script, set_value_script,
+    state_script, submit_script, viewport_point_script,
 };
 use crate::security::{ensure_loopback_ws, validate_profile_dir};
 use async_trait::async_trait;
@@ -385,6 +388,49 @@ impl BrowserAdapter for ChromiumAdapter {
         let _ = cdp::evaluate(page, &script).await?;
         cdp::wait_for_navigation(page).await;
         self.read_state(target, None).await
+    }
+
+    async fn input(
+        &mut self,
+        target: &str,
+        event: &InputEvent,
+    ) -> Result<InputOutcome, RoverError> {
+        let page = self.page_mut(target)?;
+        page.drain();
+        match event {
+            InputEvent::Click { x, y } => {
+                let point = cdp::evaluate(page, &viewport_point_script(*x, *y)).await?;
+                let (px, py) = parse_viewport_point(&point)
+                    .ok_or_else(|| RoverError::Protocol("the page point was unreadable".into()))?;
+                input::cdp_click(page, px, py).await?;
+                cdp::wait_for_navigation(page).await;
+            }
+            InputEvent::Focus { element_id } => {
+                cdp::evaluate(page, &focus_element_script(element_id)?).await?;
+            }
+            InputEvent::Blur => {
+                cdp::evaluate(page, blur_script()).await?;
+            }
+            InputEvent::SelectStep(delta) => {
+                cdp::evaluate(page, &select_step_script(*delta)).await?;
+            }
+            InputEvent::Key(key) => {
+                input::cdp_press(page, key).await?;
+                if event.may_navigate() {
+                    cdp::wait_for_navigation(page).await;
+                }
+            }
+            InputEvent::Text(text) => input::cdp_insert(page, text).await?,
+        }
+        if !event.may_move_focus() {
+            return Ok(InputOutcome {
+                editable: true,
+                focused: true,
+                select: false,
+            });
+        }
+        let focus = cdp::evaluate(page, focus_script()).await?;
+        Ok(InputOutcome::parse(&focus))
     }
 
     async fn settle(&mut self, target: &str, limit: Duration) -> bool {

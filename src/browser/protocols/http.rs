@@ -2,11 +2,24 @@
 
 use crate::error::RoverError;
 use crate::security::LOOPBACK;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Send one HTTP/1.1 request to `127.0.0.1` and return the status and body.
 pub async fn loopback(port: u16, method: &str, path: &str) -> Result<(u16, String), RoverError> {
+    request(port, method, path, None, Duration::from_secs(5)).await
+}
+
+/// Send a request with an optional JSON body and wait up to `limit` for the
+/// answer. Used for WebDriver, whose commands are JSON posts.
+pub async fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    limit: Duration,
+) -> Result<(u16, String), RoverError> {
     if !path.starts_with('/') || path.contains("://") || path.contains('\r') || path.contains('\n')
     {
         return Err(RoverError::Connection(
@@ -18,11 +31,20 @@ pub async fn loopback(port: u16, method: &str, path: &str) -> Result<(u16, Strin
             "could not connect to the browser on {LOOPBACK}:{port}: {err}"
         ))
     })?;
+    let payload = body.unwrap_or("");
+    let framing = if body.is_some() {
+        format!(
+            "Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+    } else {
+        String::new()
+    };
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {LOOPBACK}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {LOOPBACK}:{port}\r\nConnection: close\r\nAccept: application/json\r\n{framing}\r\n{payload}"
     );
     stream.write_all(request.as_bytes()).await?;
-    let bytes = read_response(&mut stream).await?;
+    let bytes = read_response(&mut stream, limit).await?;
     let text = String::from_utf8_lossy(&bytes);
     let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| {
         RoverError::Connection("the browser sent an incomplete HTTP response".into())
@@ -36,10 +58,10 @@ pub async fn loopback(port: u16, method: &str, path: &str) -> Result<(u16, Strin
     Ok((status, body.to_string()))
 }
 
-async fn read_response(stream: &mut TcpStream) -> Result<Vec<u8>, RoverError> {
+async fn read_response(stream: &mut TcpStream, limit: Duration) -> Result<Vec<u8>, RoverError> {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 8192];
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
         if tokio::time::Instant::now() >= deadline {
             break;

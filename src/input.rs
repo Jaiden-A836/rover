@@ -1,6 +1,7 @@
 //! Keyboard and mouse actions.
 
 use crate::app::{App, Mode, PromptKind, Sidebar};
+use crate::interaction::{Key, PageKey};
 use crate::ui::{HitMap, Panel};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -10,6 +11,10 @@ use ratatui::layout::{Position, Rect};
 pub enum Action {
     /// Leave Rover.
     Quit,
+    /// Send a key to the focused page element.
+    PageKey(PageKey),
+    /// Stop typing into the page.
+    StopTyping,
     /// Edit the location.
     Location,
     /// Open a URL from the bookmark bar.
@@ -216,6 +221,9 @@ pub fn key_action(app: &App, key: KeyEvent) -> Option<Action> {
         }
         return prompt_key(key, ctrl);
     }
+    if app.typing && matches!(app.mode, Mode::Browse) {
+        return typing_key(key);
+    }
     match key.code {
         KeyCode::Char('q') if !ctrl => return Some(Action::Quit),
         KeyCode::Esc => return Some(Action::Cancel),
@@ -239,6 +247,61 @@ pub fn key_action(app: &App, key: KeyEvent) -> Option<Action> {
         return files_key(key);
     }
     browse_key(app, key, ctrl, alt, shift)
+}
+
+/// Keys while the page has the keyboard. Rover keeps only what a browser
+/// keeps for itself; everything else goes to the page.
+fn typing_key(key: KeyEvent) -> Option<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Esc => return Some(Action::StopTyping),
+        KeyCode::Char('l') if ctrl => return Some(Action::Location),
+        KeyCode::Char('t') if ctrl => return Some(Action::NewTab),
+        KeyCode::Char('w') if ctrl => return Some(Action::CloseTab),
+        KeyCode::Tab if ctrl && shift => return Some(Action::PrevTab),
+        KeyCode::Tab if ctrl => return Some(Action::NextTab),
+        KeyCode::BackTab if ctrl => return Some(Action::PrevTab),
+        KeyCode::F(5) => return Some(Action::Reload),
+        _ => {}
+    }
+    page_key(key).map(Action::PageKey)
+}
+
+/// The key as the page should see it.
+pub fn page_key(key: KeyEvent) -> Option<PageKey> {
+    let mods = key.modifiers;
+    let mut out = PageKey {
+        key: Key::Enter,
+        ctrl: mods.contains(KeyModifiers::CONTROL),
+        alt: mods.contains(KeyModifiers::ALT),
+        shift: mods.contains(KeyModifiers::SHIFT),
+        meta: mods.intersects(KeyModifiers::SUPER | KeyModifiers::META),
+    };
+    out.key = match key.code {
+        KeyCode::Char(ch) => Key::Char(ch),
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => {
+            out.shift = true;
+            Key::Tab
+        }
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Esc => Key::Escape,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Insert => Key::Insert,
+        KeyCode::F(n) if (1..=12).contains(&n) => Key::F(n),
+        _ => return None,
+    };
+    Some(out)
 }
 
 fn prompt_key(key: KeyEvent, ctrl: bool) -> Option<Action> {
@@ -605,5 +668,65 @@ mod tests {
         };
         let click = event(MouseEventKind::Up(MouseButton::Left), 22, 0);
         assert_eq!(mouse_action(&hits, click), Some(Action::PlaceCursor(3)));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod typing_tests {
+    use super::*;
+    use crossterm::event::KeyEventKind;
+
+    fn event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        let mut key = KeyEvent::new(code, modifiers);
+        key.kind = KeyEventKind::Press;
+        key
+    }
+
+    #[test]
+    fn letters_and_shortcuts_keep_their_modifiers() {
+        let plain = page_key(event(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap();
+        assert_eq!(plain.typed_char(), Some('a'));
+        let shortcut = page_key(event(KeyCode::Char('a'), KeyModifiers::CONTROL)).unwrap();
+        assert!(shortcut.ctrl);
+        assert_eq!(shortcut.typed_char(), None);
+        let upper = page_key(event(KeyCode::Char('É'), KeyModifiers::SHIFT)).unwrap();
+        assert_eq!(upper.typed_char(), Some('É'));
+    }
+
+    #[test]
+    fn named_keys_map_and_backtab_is_shift_tab() {
+        let back = page_key(event(KeyCode::BackTab, KeyModifiers::SHIFT)).unwrap();
+        assert_eq!(back.key, Key::Tab);
+        assert!(back.shift);
+        assert_eq!(
+            page_key(event(KeyCode::Left, KeyModifiers::NONE))
+                .unwrap()
+                .key,
+            Key::Left
+        );
+        assert_eq!(
+            page_key(event(KeyCode::F(5), KeyModifiers::NONE))
+                .unwrap()
+                .key,
+            Key::F(5)
+        );
+        assert!(page_key(event(KeyCode::F(20), KeyModifiers::NONE)).is_none());
+    }
+
+    #[test]
+    fn browser_shortcuts_stay_with_rover_while_typing() {
+        assert_eq!(
+            typing_key(event(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(Action::StopTyping)
+        );
+        assert_eq!(
+            typing_key(event(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+            Some(Action::Location)
+        );
+        assert!(matches!(
+            typing_key(event(KeyCode::Char('j'), KeyModifiers::NONE)),
+            Some(Action::PageKey(_))
+        ));
     }
 }

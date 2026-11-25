@@ -8,7 +8,7 @@ use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageSt
 use crate::content::PageContent;
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
-use crate::interaction::Interaction;
+use crate::interaction::{InputEvent, InputOutcome, Interaction};
 use async_trait::async_trait;
 use std::path::Path;
 
@@ -101,6 +101,16 @@ pub trait BrowserAdapter: Send {
         target: &str,
         action: &Interaction,
     ) -> Result<PageState, RoverError>;
+
+    /// Send a real key press, text or mouse click to the page and report
+    /// where the keyboard focus is afterwards.
+    async fn input(
+        &mut self,
+        _target: &str,
+        _event: &InputEvent,
+    ) -> Result<InputOutcome, RoverError> {
+        Err(RoverError::Unsupported("typing into pages"))
+    }
 
     /// Scroll the browser window. The terminal view also scrolls locally.
     async fn scroll(&mut self, target: &str, delta_y: i32) -> Result<(), RoverError>;

@@ -8,6 +8,7 @@ use crate::browser::capabilities::Capabilities;
 use crate::browser::process::{ManagedProcess, firefox_args, free_loopback_port, wait_for_port};
 use crate::browser::profile::remove_private_profile;
 use crate::browser::protocols::bidi;
+use crate::browser::protocols::input;
 use crate::browser::protocols::ws::WsClient;
 use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
 use crate::content::PageContent;
@@ -17,7 +18,9 @@ use crate::content::extract::{
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::{
-    Interaction, activation_script, scroll_script, set_value_script, state_script, submit_script,
+    InputEvent, InputOutcome, Interaction, activation_script, blur_script, focus_element_script,
+    focus_script, insert_text_script, parse_viewport_point, scroll_script, select_step_script,
+    set_value_script, state_script, submit_script, viewport_point_script,
 };
 use crate::security::LOOPBACK;
 use crate::security::validate_profile_dir;
@@ -307,6 +310,56 @@ impl BrowserAdapter for FirefoxAdapter {
         };
         let _ = bidi::evaluate(self.client()?, target, &script).await?;
         self.read_state(target).await
+    }
+
+    async fn input(
+        &mut self,
+        target: &str,
+        event: &InputEvent,
+    ) -> Result<InputOutcome, RoverError> {
+        self.require_context(target)?;
+        let client = self.client()?;
+        match event {
+            InputEvent::Click { x, y } => {
+                let point = bidi::evaluate(client, target, &viewport_point_script(*x, *y)).await?;
+                let (px, py) = parse_viewport_point(&point)
+                    .ok_or_else(|| RoverError::Protocol("the page point was unreadable".into()))?;
+                input::bidi_click(client, target, px, py).await?;
+            }
+            InputEvent::Focus { element_id } => {
+                bidi::evaluate(client, target, &focus_element_script(element_id)?).await?;
+            }
+            InputEvent::Blur => {
+                bidi::evaluate(client, target, blur_script()).await?;
+            }
+            InputEvent::SelectStep(delta) => {
+                bidi::evaluate(client, target, &select_step_script(*delta)).await?;
+            }
+            InputEvent::Key(key) => {
+                input::bidi_keys(client, target, input::bidi_key_actions(key)).await?;
+            }
+            InputEvent::Text(text) => {
+                let done = if text.chars().count() > 1 {
+                    bidi::evaluate(client, target, &insert_text_script(text)?)
+                        .await
+                        .is_ok_and(|reply| reply.contains("true"))
+                } else {
+                    false
+                };
+                if !done {
+                    input::bidi_keys(client, target, input::bidi_text_actions(text)).await?;
+                }
+            }
+        }
+        if !event.may_move_focus() {
+            return Ok(InputOutcome {
+                editable: true,
+                focused: true,
+                select: false,
+            });
+        }
+        let focus = bidi::evaluate(client, target, focus_script()).await?;
+        Ok(InputOutcome::parse(&focus))
     }
 
     async fn scroll(&mut self, target: &str, delta_y: i32) -> Result<(), RoverError> {

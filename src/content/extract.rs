@@ -84,6 +84,7 @@ pub fn extraction_script() -> &'static str {
         var paragraph = clip(el.innerText);
         if (paragraph) push({ type: "paragraph", text: paragraph });
         el.querySelectorAll("a[href]").forEach(linkOf);
+        el.querySelectorAll("input,textarea,select,button").forEach(walk);
         return;
       }
       if (tag === "PRE") {

@@ -133,7 +133,7 @@ def main():
     if not a: sys.exit(__doc__)
     c, rest = a[0], a[1:]
     if c == "start": start(rest)
-    elif c == "send": send_raw(rest[0].encode().decode("unicode_escape"))
+    elif c == "send": send_raw(rest[0].encode().decode("unicode_escape").encode("latin-1").decode("utf-8", "replace") if not rest[0].isascii() else rest[0].encode().decode("unicode_escape"))
     elif c == "key": send_raw("".join(KEYS.get(k, k) for k in rest))
     elif c == "shot": shot(rest[0])
     elif c == "wait": time.sleep(float(rest[0]))

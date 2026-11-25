@@ -9,11 +9,11 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserFamily {
-    /// Chrome, Brave, Edge, Chromium, and other CDP browsers.
+    /// Chrome, Brave, Edge, Vivaldi, Opera, Chromium, and other CDP browsers.
     Chromium,
     /// Firefox, controlled through WebDriver BiDi when the installed build supports it.
     Firefox,
-    /// Detected so Rover can explain that it is not supported.
+    /// Safari, controlled through `safaridriver` (macOS only).
     Safari,
     /// A manually added executable whose protocol is not known.
     Unknown,
@@ -32,6 +32,8 @@ impl BrowserFamily {
             || name.contains("brave")
             || name.contains("edge")
             || name.contains("msedge")
+            || name.contains("vivaldi")
+            || name.contains("opera")
         {
             Self::Chromium
         } else {

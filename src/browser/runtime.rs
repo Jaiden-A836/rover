@@ -8,7 +8,7 @@ use crate::browser::types::{BrowserRecord, LaunchRequest, PageState};
 use crate::content::PageContent;
 use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
-use crate::interaction::Interaction;
+use crate::interaction::{InputEvent, Interaction};
 use crate::media;
 use crate::resource_cache::{Kind, ResourceCache};
 use image::DynamicImage;
@@ -78,6 +78,19 @@ pub enum EngineCommand {
         tab: String,
         /// Action.
         action: Interaction,
+    },
+    /// Send a key press, text or click to the page as the user would.
+    Input {
+        /// Rover tab id.
+        tab: String,
+        /// What happened.
+        event: InputEvent,
+    },
+    /// Read the page again without navigating, so typed text shows in the
+    /// text view.
+    Refresh {
+        /// Rover tab id.
+        tab: String,
     },
     /// Scroll the browser window and refresh the extraction.
     Scroll {
@@ -174,6 +187,13 @@ pub enum EngineEvent {
         state: PageState,
         /// Extracted content.
         content: PageContent,
+    },
+    /// Where the keyboard focus is after input.
+    Typing {
+        /// Rover tab id.
+        tab: String,
+        /// What has the focus.
+        outcome: crate::interaction::InputOutcome,
     },
     /// How much the page has changed, and how long it has been quiet.
     Probe {
@@ -463,6 +483,23 @@ async fn dispatch(
         EngineCommand::Interact { tab, action } => {
             let target = target_of(tabs, &tab)?;
             adapter.interact(&target, &action).await?;
+            publish_page(adapter, &target, &tab, events).await?;
+        }
+        EngineCommand::Input { tab, event } => {
+            let target = target_of(tabs, &tab)?;
+            let outcome = adapter.input(&target, &event).await?;
+            if event.may_move_focus() {
+                let _ = events.send(EngineEvent::Typing {
+                    tab: tab.clone(),
+                    outcome,
+                });
+            }
+            if event.may_navigate() {
+                publish_page(adapter, &target, &tab, events).await?;
+            }
+        }
+        EngineCommand::Refresh { tab } => {
+            let target = target_of(tabs, &tab)?;
             publish_page(adapter, &target, &tab, events).await?;
         }
         EngineCommand::Scroll { tab, delta_y } => {

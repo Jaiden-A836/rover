@@ -28,6 +28,8 @@ pub struct Capabilities {
     pub interaction: bool,
     /// Scroll the page.
     pub scroll: bool,
+    /// Send real key presses, text and mouse clicks to the page.
+    pub live_input: bool,
     /// Capture a screenshot.
     pub screenshots: bool,
     /// Receive download progress from the browser.
@@ -52,6 +54,7 @@ impl Capabilities {
             content: true,
             interaction: true,
             scroll: true,
+            live_input: true,
             screenshots: true,
             downloads: true,
             cookies: true,
@@ -71,6 +74,18 @@ impl Capabilities {
         }
     }
 
+    /// Capabilities implemented by the Safari WebDriver adapter.
+    ///
+    /// Safari always shows its own window. This adapter has no screenshot or
+    /// download reporting.
+    pub fn safari() -> Self {
+        Self {
+            screenshots: false,
+            downloads: false,
+            ..Self::chromium()
+        }
+    }
+
     /// Nothing is available.
     pub fn none() -> Self {
         Self {
@@ -84,6 +99,7 @@ impl Capabilities {
             content: false,
             interaction: false,
             scroll: false,
+            live_input: false,
             screenshots: false,
             downloads: false,
             cookies: false,
@@ -101,6 +117,7 @@ impl Capabilities {
             ("Tabs", self.tabs),
             ("Page content", self.content),
             ("Interaction", self.interaction),
+            ("Typing in pages", self.live_input),
             ("Screenshots", self.screenshots),
             ("Downloads", self.downloads),
             ("Clear cookies", self.cookies),

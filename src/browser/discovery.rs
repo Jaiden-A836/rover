@@ -115,8 +115,97 @@ fn known_browsers() -> Vec<KnownBrowser> {
             BrowserFamily::Firefox,
             firefox_paths(),
         ),
+        known(
+            "vivaldi",
+            "Vivaldi",
+            BrowserFamily::Chromium,
+            vivaldi_paths(),
+        ),
+        known(
+            "opera",
+            "Opera",
+            BrowserFamily::Chromium,
+            variant_paths(Variant::Opera),
+        ),
+        known(
+            "chrome-beta",
+            "Google Chrome Beta",
+            BrowserFamily::Chromium,
+            variant_paths(Variant::ChromeBeta),
+        ),
+        known(
+            "edge-beta",
+            "Microsoft Edge Beta",
+            BrowserFamily::Chromium,
+            variant_paths(Variant::EdgeBeta),
+        ),
+        known(
+            "firefox-developer",
+            "Firefox Developer Edition",
+            BrowserFamily::Firefox,
+            variant_paths(Variant::FirefoxDeveloper),
+        ),
+        known(
+            "firefox-nightly",
+            "Firefox Nightly",
+            BrowserFamily::Firefox,
+            variant_paths(Variant::FirefoxNightly),
+        ),
         known("safari", "Safari", BrowserFamily::Safari, safari_paths()),
     ]
+}
+
+/// Less common builds of the browsers above, from their makers.
+#[derive(Clone, Copy)]
+enum Variant {
+    Opera,
+    ChromeBeta,
+    EdgeBeta,
+    FirefoxDeveloper,
+    FirefoxNightly,
+}
+
+fn variant_paths(variant: Variant) -> Vec<PathBuf> {
+    let mac = |app: &str, exe: &str| {
+        vec![
+            PathBuf::from(format!("/Applications/{app}.app/Contents/MacOS/{exe}")),
+            home().join(format!("Applications/{app}.app/Contents/MacOS/{exe}")),
+        ]
+    };
+    if cfg!(target_os = "macos") {
+        return match variant {
+            Variant::Opera => mac("Opera", "Opera"),
+            Variant::ChromeBeta => mac("Google Chrome Beta", "Google Chrome Beta"),
+            Variant::EdgeBeta => mac("Microsoft Edge Beta", "Microsoft Edge Beta"),
+            Variant::FirefoxDeveloper => mac("Firefox Developer Edition", "firefox"),
+            Variant::FirefoxNightly => mac("Firefox Nightly", "firefox"),
+        };
+    }
+    if cfg!(target_os = "linux") {
+        let list: &[&str] = match variant {
+            Variant::Opera => &["/usr/bin/opera"],
+            Variant::ChromeBeta => &["/usr/bin/google-chrome-beta"],
+            Variant::EdgeBeta => &["/usr/bin/microsoft-edge-beta"],
+            Variant::FirefoxDeveloper => &["/usr/bin/firefox-developer-edition"],
+            Variant::FirefoxNightly => &["/usr/bin/firefox-nightly"],
+        };
+        return list.iter().map(PathBuf::from).collect();
+    }
+    if cfg!(target_os = "windows") {
+        let relative = match variant {
+            Variant::Opera => "Programs/Opera/opera.exe",
+            Variant::ChromeBeta => "Google/Chrome Beta/Application/chrome.exe",
+            Variant::EdgeBeta => "Microsoft/Edge Beta/Application/msedge.exe",
+            Variant::FirefoxDeveloper => "Firefox Developer Edition/firefox.exe",
+            Variant::FirefoxNightly => "Firefox Nightly/firefox.exe",
+        };
+        return ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+            .map(|root| root.join(relative))
+            .collect();
+    }
+    Vec::new()
 }
 
 fn known(
@@ -178,6 +267,9 @@ fn path_names() -> &'static [&'static str] {
         "microsoft-edge",
         "microsoft-edge-stable",
         "msedge",
+        "vivaldi",
+        "vivaldi-stable",
+        "opera",
         "firefox",
         "firefox-esr",
     ]
@@ -202,6 +294,8 @@ fn display_name(name: &str) -> String {
         "chromium" | "chromium-browser" => "Chromium".to_string(),
         "microsoft-edge" | "microsoft-edge-stable" | "msedge" => "Microsoft Edge".to_string(),
         "firefox" | "firefox-esr" => "Firefox".to_string(),
+        "vivaldi" | "vivaldi-stable" => "Vivaldi".to_string(),
+        "opera" => "Opera".to_string(),
         "safari" => "Safari".to_string(),
         _ => name.to_string(),
     }
@@ -241,6 +335,14 @@ fn edge_paths() -> Vec<PathBuf> {
     vec![PathBuf::from(
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     )]
+}
+
+#[cfg(target_os = "macos")]
+fn vivaldi_paths() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+        home().join("Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -288,6 +390,14 @@ fn edge_paths() -> Vec<PathBuf> {
     vec![
         PathBuf::from("/usr/bin/microsoft-edge"),
         PathBuf::from("/usr/bin/microsoft-edge-stable"),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn vivaldi_paths() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/bin/vivaldi"),
+        PathBuf::from("/usr/bin/vivaldi-stable"),
     ]
 }
 
@@ -346,6 +456,14 @@ fn edge_paths() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+fn vivaldi_paths() -> Vec<PathBuf> {
+    program_files()
+        .into_iter()
+        .map(|root| root.join("Vivaldi/Application/vivaldi.exe"))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
 fn firefox_paths() -> Vec<PathBuf> {
     program_files()
         .into_iter()
@@ -372,6 +490,10 @@ fn chromium_paths() -> Vec<PathBuf> {
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn edge_paths() -> Vec<PathBuf> {
+    Vec::new()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn vivaldi_paths() -> Vec<PathBuf> {
     Vec::new()
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

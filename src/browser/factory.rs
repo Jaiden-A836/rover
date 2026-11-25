@@ -6,6 +6,7 @@
 use crate::browser::adapter::BrowserAdapter;
 use crate::browser::adapters::chromium::ChromiumAdapter;
 use crate::browser::adapters::firefox::FirefoxAdapter;
+use crate::browser::adapters::safari::SafariAdapter;
 use crate::browser::types::{BrowserFamily, BrowserRecord, ConnectionInfo, LaunchRequest};
 use crate::error::RoverError;
 
@@ -32,11 +33,21 @@ pub async fn probe(browser: &BrowserRecord) -> Result<String, RoverError> {
         block_third_party_cookies: false,
     };
     let html = "<!DOCTYPE html><html><head><title>Rover Test</title></head><body><h1>Hello Rover</h1><p>Readable paragraph.</p><a href=\"https://example.com/next\">Example link</a></body></html>";
-    let url = format!("data:text/html,{}", urlencoding::encode(html));
+    // Served from loopback because Firefox refuses to open a data: address
+    // as a whole page when it is told to by a program.
+    let (url, server) = serve_test_page(html).await?;
     let mut launched = launch(browser, request).await?;
-    let tab = launched.adapter.create_tab(Some(&url)).await?;
+    let tab = launched.adapter.create_tab(Some(&url)).await;
+    let tab = match tab {
+        Ok(tab) => tab,
+        Err(err) => {
+            server.abort();
+            return Err(err);
+        }
+    };
     let content = launched.adapter.page_content(&tab.target_id).await?;
     let _ = launched.adapter.disconnect().await;
+    server.abort();
     let heading = content.blocks.iter().any(|block| {
         matches!(block, crate::content::Block::Heading { text, .. } if text.contains("Hello Rover"))
     });
@@ -47,6 +58,32 @@ pub async fn probe(browser: &BrowserRecord) -> Result<String, RoverError> {
         )));
     }
     Ok(format!("{} — {}", launched.info.version, content.title))
+}
+
+/// Serve one page on a loopback port until the returned task is aborted.
+async fn serve_test_page(
+    html: &'static str,
+) -> Result<(String, tokio::task::JoinHandle<()>), RoverError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind((crate::security::LOOPBACK, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    Ok((
+        format!("http://{}:{port}/", crate::security::LOOPBACK),
+        task,
+    ))
 }
 
 /// Launch the adapter that matches `browser.family`.
@@ -71,10 +108,14 @@ pub async fn launch(
                 info,
             })
         }
-        BrowserFamily::Safari => Err(RoverError::UnsupportedBrowser {
-            name: browser.name.clone(),
-            reason: "Safari has no supported local control protocol Rover can use without a private WebKit embedding".into(),
-        }),
+        BrowserFamily::Safari => {
+            let mut adapter = SafariAdapter::new(browser.clone());
+            let info = adapter.launch(request).await?;
+            Ok(Launched {
+                adapter: Box::new(adapter),
+                info,
+            })
+        }
         BrowserFamily::Unknown => Err(RoverError::UnsupportedBrowser {
             name: browser.name.clone(),
             reason: "Rover does not know which control protocol this executable speaks. Add a browser from the Chromium family or Firefox".into(),

@@ -318,7 +318,10 @@ pub fn scene_script() -> &'static str {
         if (t === "button" || t === "submit" || t === "reset" || t === "checkbox" || t === "radio" || t === "image") return "button";
         return "field";
       }
-      if (tag === "TEXTAREA" || tag === "SELECT") return "field";
+      if (tag === "TEXTAREA") return "field";
+      if (tag === "SELECT") return "select";
+      if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return "field";
+      if (el.getAttribute("role") === "textbox") return "field";
       if (tag === "BUTTON" || el.getAttribute("role") === "button" || el.hasAttribute("onclick")) return "button";
       return null;
     }
@@ -400,7 +403,8 @@ pub fn scene_script() -> &'static str {
         var opt = el.options && el.options[el.selectedIndex];
         text = (opt ? opt.text : "") + "  ▾";
       } else return;
-      if (!text || !c) return;
+      var focused = el === document.activeElement && typeof el.selectionStart === "number";
+      if (!focused && (!text || !c)) return;
       var padL = px(cs.paddingLeft) + px(cs.borderLeftWidth), padT = px(cs.paddingTop) + px(cs.borderTopWidth);
       var centered = cs.textAlign === "center" || (tag === "INPUT" && /^(submit|button|reset)$/i.test(el.type));
       var lines = String(text).split("\n").slice(0, 12);
@@ -409,8 +413,18 @@ pub fn scene_script() -> &'static str {
         var w = Math.min(rect.w - padL * 2, lines[i].length * fs * 0.55);
         var x = centered ? rect.x + (rect.w - w) / 2 : rect.x + padL;
         var y = tag === "TEXTAREA" ? rect.y + padT + i * lh : rect.y + (rect.h - lh) / 2;
+        if (!text || !c) continue;
         push({ t: "text", x: x, y: y, w: w, h: lh, s: lines[i], fs: fs,
                fw: parseInt(cs.fontWeight, 10) || 400, ff: cs.fontFamily, c: c }, z, clip);
+      }
+      if (focused) {
+        var before = String(el.type === "password" ? new Array((el.value || "").length + 1).join("•") : (el.value || "")).slice(0, el.selectionStart).split("\n");
+        var ln = tag === "TEXTAREA" ? before.length - 1 : 0;
+        var cx = Math.min(rect.x + padL + before[before.length - 1].length * fs * 0.55, rect.x + rect.w - 2);
+        var cy = tag === "TEXTAREA" ? rect.y + padT + ln * lh : rect.y + (rect.h - lh) / 2;
+        var cc = c || [0, 0, 0, 255];
+        push({ t: "box", x: cx, y: cy, w: Math.max(1.5, fs * 0.1), h: lh, r: 0, bg: [cc[0], cc[1], cc[2], 255],
+               bw: [0, 0, 0, 0], bc: [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]] }, z, clip);
       }
     }
     function walk(el, clip, o, z) {

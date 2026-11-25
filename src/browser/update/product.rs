@@ -18,7 +18,7 @@ pub enum Product {
     Firefox,
     /// Firefox Extended Support Release.
     FirefoxEsr,
-    /// Safari. Rover cannot drive it, but it stays in the list.
+    /// Safari, driven through safaridriver.
     Safari,
     /// Anything else, such as a manually added executable.
     Other,

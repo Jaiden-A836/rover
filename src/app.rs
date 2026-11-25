@@ -14,7 +14,7 @@ use crate::error::RoverError;
 use crate::history::History;
 use crate::import_export::{self, DataCategory};
 use crate::input::{self, Action};
-use crate::interaction::{Interaction, InteractiveKind};
+use crate::interaction::{InputEvent, Interaction, InteractiveKind, Key, PageKey};
 use crate::media::{self, ImageCache};
 use crate::navigation::{Location, is_internal, resolve_location};
 use crate::render::paint::{self, Band, BandRequest};
@@ -28,7 +28,8 @@ use crate::tabs::{Tab, TabSet};
 use crate::terminal::TerminalCaps;
 use crate::ui::{self, HitMap, HomePage, home_lines};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, MouseEvent, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyEventKind, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -71,6 +72,9 @@ pub enum Mode {
     /// Single-line editor.
     Prompt(Prompt),
 }
+
+/// Shown while keys go to the page.
+const TYPING_STATUS: &str = "Keys go to the page. Esc stops.";
 
 /// An open text prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +238,14 @@ pub struct App {
     /// When the page layout was last read, and how many reads in a row changed it.
     scene_at: Instant,
     scene_churn: u32,
+    /// Keys go to the focused page element instead of Rover.
+    pub typing: bool,
+    /// When typed input should next be redrawn from the page.
+    typing_due: Option<Instant>,
+    /// The focused page element takes text, so characters are inserted.
+    page_editable: bool,
+    /// The focused page element is a drop-down list.
+    page_select: bool,
     /// Page zoom as an index into `ZOOM_STEPS`.
     zoom: usize,
     /// Source of the picture shown full size over the page, if any.
@@ -295,7 +307,7 @@ impl App {
                 .filter(|browser| {
                     matches!(
                         browser.family,
-                        BrowserFamily::Chromium | BrowserFamily::Firefox
+                        BrowserFamily::Chromium | BrowserFamily::Firefox | BrowserFamily::Safari
                     )
                 })
                 .count(),
@@ -362,6 +374,10 @@ impl App {
             probe_busy: false,
             scene_at: Instant::now(),
             scene_churn: 0,
+            typing: false,
+            typing_due: None,
+            page_editable: true,
+            page_select: false,
             zoom: DEFAULT_ZOOM,
             lightbox: None,
             scene_tried: std::collections::HashSet::new(),
@@ -565,8 +581,9 @@ impl App {
             self.after_draw();
             self.set_window_title();
             let loading = self.is_loading();
-            let wait = if matches!(self.mode, Mode::Prompt(_)) || loading || self.rendered_active()
-            {
+            let wait = if self.typing_due.is_some() {
+                Duration::from_millis(40)
+            } else if matches!(self.mode, Mode::Prompt(_)) || loading || self.rendered_active() {
                 Duration::from_millis(500)
             } else {
                 Duration::from_secs(2)
@@ -616,6 +633,7 @@ impl App {
                 Wake::Idle => while idle_rx.try_recv().is_ok() {},
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
+                    self.redraw_typed();
                     if loading {
                         self.refresh_scene();
                     } else {
@@ -636,7 +654,7 @@ impl App {
     fn on_terminal(&mut self, event: Event) {
         match event {
             Event::Paste(text) => self.paste_text(&text),
-            Event::Key(key) => {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if let Some(action) = input::key_action(self, key) {
                     self.apply(action);
                 }
@@ -761,7 +779,27 @@ impl App {
     }
 
     fn apply(&mut self, action: Action) {
+        if self.typing
+            && matches!(
+                action,
+                Action::SelectTab(_)
+                    | Action::NextTab
+                    | Action::PrevTab
+                    | Action::NewTab
+                    | Action::CloseTab
+                    | Action::CloseTabAt(_)
+                    | Action::Back
+                    | Action::Forward
+                    | Action::Reload
+                    | Action::OpenLink { .. }
+            )
+        {
+            self.typing = false;
+            self.typing_due = None;
+        }
         match action {
+            Action::PageKey(key) => self.page_key(key),
+            Action::StopTyping => self.stop_typing(),
             Action::Quit => self.quit = true,
             Action::Location => self.prompt_location(),
             Action::OpenLink { url, new_tab } => self.navigate(url, new_tab),
@@ -923,6 +961,7 @@ impl App {
                 content,
             } => self.install_page(tab, state, content),
             EngineEvent::Scene { tab, scene } => self.install_scene(tab, *scene),
+            EngineEvent::Typing { tab, outcome } => self.on_typing(&tab, outcome),
             EngineEvent::Probe { tab, rev, quiet } => self.on_probe(&tab, rev, quiet),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::SheetReady { url, css } => {
@@ -1154,10 +1193,10 @@ impl App {
         };
         if !matches!(
             browser.family,
-            BrowserFamily::Chromium | BrowserFamily::Firefox
+            BrowserFamily::Chromium | BrowserFamily::Firefox | BrowserFamily::Safari
         ) {
             self.fail(format!(
-                "{} cannot be controlled by Rover. Choose Chromium, Brave, Chrome, Edge, or Firefox.",
+                "{} cannot be controlled by Rover. Choose Chromium, Brave, Chrome, Edge, Vivaldi, Firefox, or Safari.",
                 browser.name
             ));
             return;
@@ -1418,7 +1457,13 @@ impl App {
                     self.navigate(href, new_tab);
                 }
             }
-            InteractiveKind::Field | InteractiveKind::Password => {
+            InteractiveKind::Field | InteractiveKind::Password if self.live_input() => {
+                self.typing = true;
+                self.page_editable = true;
+                self.status = TYPING_STATUS.into();
+                self.send_input(InputEvent::Focus { element_id });
+            }
+            InteractiveKind::Field | InteractiveKind::Password | InteractiveKind::Select => {
                 self.open_prompt(
                     PromptKind::Form {
                         element_id,
@@ -2260,7 +2305,98 @@ impl App {
         }
     }
 
+    /// Whether the page can be typed into through the browser.
+    fn live_input(&self) -> bool {
+        self.connected && self.tabs.current().is_some_and(|tab| !tab.is_local())
+    }
+
+    fn send_input(&mut self, event: InputEvent) {
+        let Some(tab) = self.tabs.current().filter(|tab| !tab.is_local()) else {
+            return;
+        };
+        let id = tab.id.clone();
+        if matches!(event, InputEvent::Key(_) | InputEvent::Text(_)) {
+            self.typing_due.get_or_insert_with(Instant::now);
+        }
+        self.send(EngineCommand::Input { tab: id, event });
+    }
+
+    fn page_key(&mut self, key: PageKey) {
+        if self.page_select {
+            let step = match key.key {
+                Key::Up | Key::Left => Some(-1),
+                Key::Down | Key::Right => Some(1),
+                _ => None,
+            };
+            if let Some(step) = step {
+                self.send_input(InputEvent::SelectStep(step));
+                return;
+            }
+        }
+        match key.typed_char() {
+            Some(ch) if self.page_editable => self.send_input(InputEvent::Text(ch.to_string())),
+            _ => self.send_input(InputEvent::Key(key)),
+        }
+    }
+
+    fn stop_typing(&mut self) {
+        self.typing = false;
+        self.typing_due = None;
+        self.status = "Stopped typing in the page.".into();
+        self.send_input(InputEvent::Blur);
+        self.refresh_typed();
+    }
+
+    fn on_typing(&mut self, id: &str, outcome: crate::interaction::InputOutcome) {
+        if self.tabs.current().is_none_or(|tab| tab.id != id) {
+            return;
+        }
+        self.page_editable = outcome.editable;
+        self.page_select = outcome.select;
+        if outcome.focused {
+            if !self.typing {
+                self.typing = true;
+                self.status = TYPING_STATUS.into();
+            }
+        } else if self.typing {
+            self.typing = false;
+            self.typing_due = None;
+            self.status.clear();
+        }
+        self.refresh_typed();
+    }
+
+    /// Redraw the page from the browser a moment after typing.
+    fn redraw_typed(&mut self) {
+        let Some(due) = self.typing_due else {
+            return;
+        };
+        if due.elapsed() < Duration::from_millis(30) || self.scene_busy {
+            return;
+        }
+        self.typing_due = None;
+        self.refresh_typed();
+    }
+
+    /// Show what the page now holds: a fresh layout when Rover draws the
+    /// page, a fresh reading when it shows text.
+    fn refresh_typed(&mut self) {
+        if self.can_render() {
+            self.refresh_scene();
+        } else if let Some(tab) = self.tabs.current().filter(|tab| !tab.is_local()) {
+            let tab = tab.id.clone();
+            self.send(EngineCommand::Refresh { tab });
+        }
+    }
+
     fn paste_text(&mut self, text: &str) {
+        if self.typing && matches!(self.mode, Mode::Browse) {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if !text.is_empty() {
+                self.send_input(InputEvent::Text(text));
+            }
+            return;
+        }
         let text = text.replace(['\n', '\r', '\t'], "");
         if text.is_empty() {
             return;
@@ -2456,6 +2592,22 @@ impl App {
         tab.selected = index;
         self.ring = false;
         let hit = scene.hits[index].clone();
+        self.typing = false;
+        if matches!(hit.k, InteractiveKind::Field | InteractiveKind::Password) && self.live_input()
+        {
+            // A real click puts the caret where it was clicked.
+            let rect = &hit.rect;
+            let x = fx.clamp(rect.x + 1.0, (rect.x + rect.w - 1.0).max(rect.x + 1.0));
+            let y = fy.clamp(rect.y + 1.0, (rect.y + rect.h - 1.0).max(rect.y + 1.0));
+            self.typing = true;
+            self.page_editable = true;
+            self.status = TYPING_STATUS.into();
+            self.send_input(InputEvent::Click {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            });
+            return;
+        }
         self.activate_kind(hit.k, hit.id, hit.href, new_tab);
     }
 
@@ -3104,6 +3256,7 @@ fn setup_terminal(
     if crate::terminal::TerminalCaps::detect().mouse {
         let _ = execute!(stdout, EnableMouseCapture);
     }
+    let _ = execute!(stdout, EnableBracketedPaste);
     let (out, state) = crate::terminal::AsyncOut::start(idle);
     Ok((Terminal::new(CrosstermBackend::new(out))?, state))
 }
@@ -3117,6 +3270,7 @@ impl Drop for TerminalGuard {
             io::stdout(),
             LeaveAlternateScreen,
             DisableMouseCapture,
+            DisableBracketedPaste,
             crossterm::cursor::Show
         );
     }

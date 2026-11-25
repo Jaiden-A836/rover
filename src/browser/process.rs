@@ -181,6 +181,8 @@ pub fn firefox_args(
         profile.display().to_string(),
         format!("--remote-debugging-port={port}"),
         format!("--remote-allow-hosts={LOOPBACK}"),
+        // Newer Firefox refuses a socket whose Origin is not listed.
+        format!("--remote-allow-origins=http://{LOOPBACK}:{port}"),
         "--no-remote".into(),
     ];
     if headless {

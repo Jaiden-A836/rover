@@ -1231,3 +1231,93 @@ async fn leaving_a_page_answers_queued_pictures() {
     assert!(left, "the engine never reached the new page");
     assert_eq!(answered.len(), wanted.len(), "some pictures got no answer");
 }
+
+/// Pictures fetched once are saved to disk and served from there afterwards.
+#[tokio::test]
+#[ignore = "needs network access"]
+async fn pictures_are_served_from_the_disk_cache() {
+    use rover::browser::runtime::{EngineCommand, EngineEvent, EngineHandle};
+    use rover::browser::types::LaunchRequest;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    let Some(browser) = first_chromium() else {
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("rover-disk-{}", uuid::Uuid::new_v4()));
+    let cache = profile.join("resources");
+    let request = LaunchRequest {
+        profile_dir: profile.join("profile"),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut engine = EngineHandle::spawn();
+    engine.send(EngineCommand::SetResourceCache {
+        dir: Some(cache.clone()),
+    });
+    engine.send(EngineCommand::Launch { browser, request });
+    engine.send(EngineCommand::NewTab {
+        url: Some("https://en.wikipedia.org/wiki/Cheese".into()),
+    });
+    let mut tab = String::new();
+    let mut sources = Vec::new();
+    let limit = tokio::time::Instant::now() + Duration::from_secs(40);
+    while sources.is_empty() && tokio::time::Instant::now() < limit {
+        let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(20), engine.recv()).await
+        else {
+            break;
+        };
+        match event {
+            EngineEvent::TabOpened { tab: id, .. } => {
+                tab = id;
+            }
+            EngineEvent::Page { .. } => engine.send(EngineCommand::Scene {
+                tab: tab.clone(),
+                width: 900,
+                height: 700,
+            }),
+            EngineEvent::Scene { scene, .. } => sources = scene.image_sources(),
+            _ => {}
+        }
+    }
+    sources.retain(|(_, src)| src.starts_with("http"));
+    sources.truncate(24);
+    assert!(!sources.is_empty(), "the page had no pictures");
+    let round = async |engine: &mut EngineHandle| {
+        engine.send(EngineCommand::FetchImages {
+            tab: tab.clone(),
+            images: sources.clone(),
+        });
+        let start = Instant::now();
+        let mut done = HashSet::new();
+        let mut decoded = 0;
+        while done.len() < sources.len() {
+            let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_secs(20), engine.recv()).await
+            else {
+                break;
+            };
+            if let EngineEvent::ImageReady { src, image, .. } = event {
+                if image.is_some() {
+                    decoded += 1;
+                }
+                done.insert(src);
+            }
+        }
+        (start.elapsed(), decoded)
+    };
+    let (cold, cold_ok) = round(&mut engine).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let files = std::fs::read_dir(&cache).map_or(0, std::iter::Iterator::count);
+    let (warm, warm_ok) = round(&mut engine).await;
+    eprintln!(
+        "{} pictures: from the browser {cold:?} ({cold_ok} decoded), from disk {warm:?} ({warm_ok} decoded), {files} files saved",
+        sources.len()
+    );
+    assert!(files > 0, "nothing was saved");
+    assert_eq!(cold_ok, warm_ok, "disk copies must decode like the originals");
+    let _ = std::fs::remove_dir_all(&profile);
+}

@@ -1177,6 +1177,9 @@ impl App {
         self.browser_name = browser.name.clone();
         self.settings.general.default_browser_id = Some(browser.id.clone());
         let _ = self.store.save_settings(&self.settings);
+        let resources = (!self.settings.privacy.private_session)
+            .then(|| self.store.cache_dir().join("resources"));
+        self.send(EngineCommand::SetResourceCache { dir: resources });
         self.send(EngineCommand::Launch { browser, request });
     }
 
@@ -2578,7 +2581,7 @@ impl App {
     /// Images far from the view are not loaded until the reader scrolls toward
     /// them, and the cache drops the least recently used ones over its budget.
     fn request_scene_images(&mut self) {
-        const IN_FLIGHT: usize = 8;
+        const IN_FLIGHT: usize = 16;
         let Some(geom) = self.page_geom else {
             return;
         };
@@ -2589,7 +2592,7 @@ impl App {
             return;
         };
         let id = tab.id.clone();
-        let (from, to) = (tab.view_y - geom.vh * 2.0, tab.view_y + geom.vh * 3.0);
+        let (from, to) = (tab.view_y - geom.vh * 2.0, tab.view_y + geom.vh * 4.0);
         let centre = tab.view_y + geom.vh / 2.0;
         let mut wanted: Vec<(f32, String, String)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -2631,7 +2634,7 @@ impl App {
         for (_, src) in &jobs {
             self.images.insert_pending(src);
         }
-        for chunk in jobs.chunks(4) {
+        for chunk in jobs.chunks(8) {
             self.send(EngineCommand::FetchImages {
                 tab: id.clone(),
                 images: chunk.to_vec(),
@@ -2787,6 +2790,10 @@ impl App {
         }
         self.send(EngineCommand::Shutdown);
         tokio::time::sleep(Duration::from_millis(200)).await;
+        if self.settings.privacy.clear_cookies_on_exit {
+            // Saved pictures can be as personal as cookies.
+            let _ = cache::clear_directory(&self.store.cache_dir().join("resources"));
+        }
     }
 
     fn new_tab(&mut self) {

@@ -10,6 +10,7 @@ use crate::downloads::DownloadUpdate;
 use crate::error::RoverError;
 use crate::interaction::Interaction;
 use crate::media;
+use crate::resource_cache::{Kind, ResourceCache};
 use image::DynamicImage;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -114,6 +115,12 @@ pub enum EngineCommand {
         sheets: Vec<String>,
         /// Font files, as written in `@font-face`.
         fonts: Vec<String>,
+    },
+    /// Keep fetched pictures, style sheets and fonts in this folder, or stop
+    /// keeping them when `None`.
+    SetResourceCache {
+        /// Folder to use.
+        dir: Option<PathBuf>,
     },
     /// Update the download directory.
     SetDownloadDir {
@@ -265,6 +272,7 @@ async fn run(
     let mut adapter: Option<Box<dyn crate::browser::adapter::BrowserAdapter>> = None;
     let mut tabs: HashMap<String, String> = HashMap::new();
     let mut queue: VecDeque<EngineCommand> = VecDeque::new();
+    let mut cache: Option<Arc<ResourceCache>> = None;
     loop {
         if queue.is_empty() {
             match commands.recv().await {
@@ -339,6 +347,9 @@ async fn run(
                     let _ = events.send(EngineEvent::Disconnected);
                 }
             }
+            EngineCommand::SetResourceCache { dir } => {
+                cache = dir.map(|dir| Arc::new(ResourceCache::new(dir, CACHE_BYTES)));
+            }
             other => {
                 let Some(adapter) = adapter.as_mut() else {
                     let _ = events.send(EngineEvent::Failed {
@@ -346,7 +357,9 @@ async fn run(
                     });
                     continue;
                 };
-                if let Err(err) = dispatch(adapter.as_mut(), &mut tabs, other, &events).await {
+                if let Err(err) =
+                    dispatch(adapter.as_mut(), &mut tabs, other, &events, cache.as_ref()).await
+                {
                     if err.is_disconnected() {
                         let _ = events.send(EngineEvent::Disconnected);
                     } else {
@@ -395,6 +408,7 @@ async fn dispatch(
     tabs: &mut HashMap<String, String>,
     command: EngineCommand,
     events: &mpsc::UnboundedSender<EngineEvent>,
+    cache: Option<&Arc<ResourceCache>>,
 ) -> Result<(), RoverError> {
     match command {
         EngineCommand::NewTab { url } => {
@@ -493,23 +507,16 @@ async fn dispatch(
         }
         EngineCommand::FetchImages { tab, images } => {
             let target = target_of(tabs, &tab)?;
-            let results = adapter.read_images(&target, images).await;
-            let decoded = futures_util::future::join_all(results.into_iter().map(
-                |(src, result)| async move {
-                    match result {
-                        Ok(bytes) => decode_ready(src, bytes).await,
-                        Err(err) => EngineEvent::ImageReady {
-                            src,
-                            image: None,
-                            error: Some(err.to_string()),
-                        },
-                    }
-                },
-            ))
-            .await;
-            for event in decoded {
-                let _ = events.send(event);
+            let kinds = vec![Kind::Image; images.len()];
+            let (hits, misses) = split_cached(cache, images, &kinds).await;
+            let mut ready = hits;
+            for group in misses.chunks(PARALLEL_READS) {
+                let results = adapter.read_images(&target, group.to_vec()).await;
+                remember(cache, &results);
+                ready.extend(results);
+                send_images(&mut ready, events).await;
             }
+            send_images(&mut ready, events).await;
         }
         EngineCommand::FetchFonts { tab, sheets, fonts } => {
             let target = target_of(tabs, &tab)?;
@@ -518,16 +525,28 @@ async fn dispatch(
                 .chain(fonts.iter())
                 .map(|url| (String::new(), url.clone()))
                 .collect();
-            let mut results = adapter.read_images(&target, jobs).await.into_iter();
+            let kinds: Vec<Kind> = sheets
+                .iter()
+                .map(|_| Kind::Sheet)
+                .chain(fonts.iter().map(|_| Kind::Font))
+                .collect();
+            let (mut found, misses) = split_cached(cache, jobs, &kinds).await;
+            for group in misses.chunks(PARALLEL_READS) {
+                let results = adapter.read_images(&target, group.to_vec()).await;
+                remember(cache, &results);
+                found.extend(results);
+            }
+            let mut by_url: HashMap<String, Result<Vec<u8>, RoverError>> =
+                found.into_iter().collect();
             for url in sheets {
-                let css = results
-                    .next()
-                    .and_then(|(_, result)| result.ok())
+                let css = by_url
+                    .remove(&url)
+                    .and_then(Result::ok)
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
                 let _ = events.send(EngineEvent::SheetReady { url, css });
             }
             let converted = futures_util::future::join_all(fonts.into_iter().map(|url| {
-                let bytes = results.next().and_then(|(_, result)| result.ok());
+                let bytes = by_url.remove(&url).and_then(Result::ok);
                 async move {
                     let data = match bytes {
                         Some(bytes) => tokio::task::spawn_blocking(move || {
@@ -559,9 +578,90 @@ async fn dispatch(
                 return Err(RoverError::Unsupported("clear cookies"));
             }
         }
-        EngineCommand::Launch { .. } | EngineCommand::Health | EngineCommand::Shutdown => {}
+        EngineCommand::Launch { .. }
+        | EngineCommand::SetResourceCache { .. }
+        | EngineCommand::Health
+        | EngineCommand::Shutdown => {}
     }
     Ok(())
+}
+
+/// Reads in flight at once. More than this only queues inside the browser.
+const PARALLEL_READS: usize = 8;
+/// Most disk the resource cache may use.
+const CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+type Fetched = Vec<(String, Result<Vec<u8>, RoverError>)>;
+
+/// Split `jobs` into those the disk cache already holds and those it does not.
+async fn split_cached(
+    cache: Option<&Arc<ResourceCache>>,
+    jobs: Vec<(String, String)>,
+    kinds: &[Kind],
+) -> (Fetched, Vec<(String, String)>) {
+    let Some(cache) = cache else {
+        return (Vec::new(), jobs);
+    };
+    let cache = Arc::clone(cache);
+    let kinds = kinds.to_vec();
+    let all = jobs.clone();
+    let looked = tokio::task::spawn_blocking(move || {
+        all.iter()
+            .zip(kinds)
+            .map(|((_, url), kind)| cache.get(url, kind))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    for (index, job) in jobs.into_iter().enumerate() {
+        match looked.get(index).cloned().flatten() {
+            Some(bytes) => hits.push((job.1, Ok(bytes))),
+            None => misses.push(job),
+        }
+    }
+    (hits, misses)
+}
+
+/// Save what was fetched, without making the caller wait for the disk.
+fn remember(cache: Option<&Arc<ResourceCache>>, results: &[(String, Result<Vec<u8>, RoverError>)]) {
+    let Some(cache) = cache else {
+        return;
+    };
+    let saved: Vec<(String, Vec<u8>)> = results
+        .iter()
+        .filter_map(|(url, result)| Some((url.clone(), result.as_ref().ok()?.clone())))
+        .collect();
+    if saved.is_empty() {
+        return;
+    }
+    let cache = Arc::clone(cache);
+    tokio::task::spawn_blocking(move || {
+        for (url, bytes) in saved {
+            cache.put(&url, &bytes);
+        }
+    });
+}
+
+/// Decode what is ready, in parallel, and report each picture.
+async fn send_images(ready: &mut Fetched, events: &mpsc::UnboundedSender<EngineEvent>) {
+    let batch = std::mem::take(ready);
+    let decoded =
+        futures_util::future::join_all(batch.into_iter().map(|(src, result)| async move {
+            match result {
+                Ok(bytes) => decode_ready(src, bytes).await,
+                Err(err) => EngineEvent::ImageReady {
+                    src,
+                    image: None,
+                    error: Some(err.to_string()),
+                },
+            }
+        }))
+        .await;
+    for event in decoded {
+        let _ = events.send(event);
+    }
 }
 
 async fn decode_ready(src: String, bytes: Vec<u8>) -> EngineEvent {

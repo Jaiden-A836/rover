@@ -153,12 +153,15 @@ impl BrowserAdapter for ChromiumAdapter {
         validate_profile_dir(&request.profile_dir)?;
         prepare_profile(&request)?;
         let port = free_loopback_port()?;
-        let (args, rejected) = chromium_args(
+        let (mut args, rejected) = chromium_args(
             port,
             &request.profile_dir,
             request.headless,
             &request.extra_args,
         );
+        if request.mute_audio {
+            args.push("--mute-audio".into());
+        }
         if !rejected.is_empty() {
             tracing::warn!(
                 count = rejected.len(),
@@ -342,6 +345,44 @@ impl BrowserAdapter for ChromiumAdapter {
         let client = WsClient::connect(&socket).await?;
         let text = cdp::evaluate(&client, crate::render::script::scene_script()).await?;
         Ok(Some(text))
+    }
+
+    async fn page_script(
+        &mut self,
+        target: &str,
+        script: &str,
+        user_action: bool,
+    ) -> Result<String, RoverError> {
+        cdp::evaluate_as(self.page_mut(target)?, script, user_action).await
+    }
+
+    async fn capture_region(
+        &mut self,
+        target: &str,
+        region: [f64; 4],
+        max_width: u32,
+    ) -> Result<Vec<u8>, RoverError> {
+        let [x, y, width, height] = region;
+        let scale = (f64::from(max_width) / width.max(1.0)).min(1.0);
+        let result = self
+            .page_mut(target)?
+            .call(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "jpeg",
+                    "quality": 70,
+                    "captureBeyondViewport": true,
+                    "clip": { "x": x, "y": y, "width": width, "height": height, "scale": scale },
+                }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        let data = result
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| RoverError::Protocol("the browser sent no picture".into()))?;
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+            .map_err(|_| RoverError::Protocol("the picture was not readable".into()))
     }
 
     async fn page_probe(&mut self, target: &str) -> Result<String, RoverError> {
@@ -712,6 +753,7 @@ mod tests {
                 extra_args: Vec::new(),
                 private_session: true,
                 block_third_party_cookies: false,
+                mute_audio: false,
             })
             .await;
         if let Err(err) = launched {

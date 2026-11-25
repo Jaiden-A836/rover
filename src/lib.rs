@@ -19,6 +19,7 @@ pub mod input;
 pub mod interaction;
 pub mod media;
 pub mod navigation;
+pub mod playback;
 pub mod render;
 pub mod resource_cache;
 pub mod security;

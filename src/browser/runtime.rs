@@ -104,6 +104,17 @@ pub enum EngineCommand {
         /// Rover tab id.
         tab: String,
     },
+    /// Control the page's video and audio, and read where they are.
+    Media {
+        /// Rover tab id.
+        tab: String,
+        /// Rover's id for the element, or `None` for the page's main media.
+        id: Option<String>,
+        /// What to do.
+        action: crate::playback::MediaAction,
+        /// Width of the picture to return, 0 for none.
+        frame: u32,
+    },
     /// Read the page layout for Rover's renderer.
     Scene {
         /// Rover tab id.
@@ -203,6 +214,19 @@ pub enum EngineEvent {
         rev: u64,
         /// Milliseconds since the last change.
         quiet: u64,
+        /// Some video or audio is playing.
+        media: bool,
+    },
+    /// Where the page's media is, and its current picture.
+    Media {
+        /// Rover tab id.
+        tab: String,
+        /// The report, or why there is none.
+        report: Result<crate::playback::MediaReport, String>,
+        /// The picture, decoded.
+        image: Option<Arc<DynamicImage>>,
+        /// The user asked for this, as opposed to a routine look.
+        asked: bool,
     },
     /// The page layout for Rover's renderer.
     Scene {
@@ -521,6 +545,75 @@ async fn dispatch(
                     .get("quiet")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0),
+                media: value
+                    .get("media")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        EngineCommand::Media {
+            tab,
+            id,
+            action,
+            frame,
+        } => {
+            // A failed poll is reported as data, never as a browser error.
+            let target = target_of(tabs, &tab)?;
+            let script = crate::playback::media_script(id.as_deref(), action, frame)?;
+            let report = adapter
+                .page_script(
+                    &target,
+                    &script,
+                    action != crate::playback::MediaAction::Poll,
+                )
+                .await
+                .and_then(|text| crate::playback::MediaReport::parse(&text));
+            let (report, image) = match report {
+                Ok(mut report) => {
+                    let mut image = report
+                        .frame
+                        .take()
+                        .and_then(|url| crate::media::decode_data_url(&url).ok())
+                        .map(Arc::new);
+                    #[cfg(debug_assertions)]
+                    if image.is_none() && report.tainted {
+                        crate::debug::log_line(&format!("tainted video, rect {:?}", report.rect));
+                    }
+                    if image.is_none() && frame > 0 && report.playing() {
+                        if let Some(region) = report.rect.filter(|r| r[2] >= 4.0 && r[3] >= 4.0) {
+                            // The page does not let script read the picture:
+                            // take it from the browser's own screen instead.
+                            let shot = adapter.capture_region(&target, region, frame).await;
+                            #[cfg(debug_assertions)]
+                            if let Err(err) = &shot {
+                                crate::debug::log_line(&format!("video capture failed: {err}"));
+                            }
+                            #[cfg(debug_assertions)]
+                            if let Ok(bytes) = &shot {
+                                crate::debug::log_line(&format!(
+                                    "video capture {} bytes, decode {:?}",
+                                    bytes.len(),
+                                    crate::media::decode(bytes).map(|i| (i.width(), i.height()))
+                                ));
+                            }
+                            image = shot
+                                .ok()
+                                .and_then(|bytes| crate::media::decode(&bytes).ok())
+                                .map(Arc::new);
+                            if image.is_some() {
+                                report.tainted = false;
+                            }
+                        }
+                    }
+                    (Ok(report), image)
+                }
+                Err(err) => (Err(err.to_string()), None),
+            };
+            let _ = events.send(EngineEvent::Media {
+                tab,
+                report,
+                image,
+                asked: action != crate::playback::MediaAction::Poll,
             });
         }
         EngineCommand::Scene { tab, width, height } => {

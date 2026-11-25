@@ -97,6 +97,8 @@ pub struct LaunchRequest {
     pub private_session: bool,
     /// Ask a fresh Chromium profile to block third-party cookies.
     pub block_third_party_cookies: bool,
+    /// Start the browser with its sound off.
+    pub mute_audio: bool,
 }
 
 /// Result of a successful launch. The control URL is not retained here.

@@ -2,6 +2,7 @@
 
 use crate::app::{App, Mode, PromptKind, Sidebar};
 use crate::interaction::{Key, PageKey};
+use crate::playback::MediaAction;
 use crate::ui::{HitMap, Panel};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -67,6 +68,8 @@ pub enum Action {
     PageClick { col: u16, row: u16, new_tab: bool },
     /// Switch between Rover's drawn page and page text.
     ToggleRendered,
+    /// Play, pause, seek, mute or change the volume of the page's media.
+    Media(crate::playback::MediaAction),
     /// Zoom the page in or out by steps.
     Zoom(i32),
     /// Return the page to 100%.
@@ -185,6 +188,9 @@ pub fn help_lines() -> &'static [(&'static str, &'static str)] {
         ("j k  down up", "Move between controls"),
         ("pgdn pgup space", "Scroll"),
         ("g / G", "Top / bottom"),
+        ("p", "Play or pause the page's video or audio"),
+        ("left / right  , / .", "Seek 5 / 10 seconds back or forward"),
+        ("m / v / V", "Mute / volume down / volume up"),
         ("ctrl+d", "Bookmark this page"),
         (
             "ctrl+b / ctrl+h / ctrl+j",
@@ -390,6 +396,14 @@ fn browse_key(app: &App, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> O
         KeyCode::Char('+' | '=') => Some(Action::Zoom(1)),
         KeyCode::Char('-' | '_') => Some(Action::Zoom(-1)),
         KeyCode::Char('0') => Some(Action::ZoomReset),
+        KeyCode::Char('p') => Some(Action::Media(MediaAction::Toggle)),
+        KeyCode::Char('m') => Some(Action::Media(MediaAction::Mute)),
+        KeyCode::Char('v') => Some(Action::Media(MediaAction::Volume(-10))),
+        KeyCode::Char('V') => Some(Action::Media(MediaAction::Volume(10))),
+        KeyCode::Left => Some(Action::Media(MediaAction::Seek(-5))),
+        KeyCode::Right => Some(Action::Media(MediaAction::Seek(5))),
+        KeyCode::Char(',') => Some(Action::Media(MediaAction::Seek(-10))),
+        KeyCode::Char('.') => Some(Action::Media(MediaAction::Seek(10))),
         KeyCode::Char('s') => Some(Action::Settings),
         KeyCode::Char('o') => Some(Action::Browsers),
         KeyCode::Char('y') => Some(Action::Copy),
@@ -588,6 +602,34 @@ mod tests {
             .join(" ");
         assert!(text.contains("ctrl+l"));
         assert!(text.contains('q'));
+    }
+
+    #[test]
+    fn media_keys_map_to_playback() {
+        use crate::playback::MediaAction;
+        let root = std::env::temp_dir().join(format!("rover-keys-{}", uuid::Uuid::new_v4()));
+        let app = App::open(root, None, false).expect("app");
+        let key = |code| key_action(&app, KeyEvent::new(code, KeyModifiers::NONE));
+        assert_eq!(
+            key(KeyCode::Char('p')),
+            Some(Action::Media(MediaAction::Toggle))
+        );
+        assert_eq!(
+            key(KeyCode::Right),
+            Some(Action::Media(MediaAction::Seek(5)))
+        );
+        assert_eq!(
+            key(KeyCode::Char(',')),
+            Some(Action::Media(MediaAction::Seek(-10)))
+        );
+        assert_eq!(
+            key(KeyCode::Char('V')),
+            Some(Action::Media(MediaAction::Volume(10)))
+        );
+        assert_eq!(
+            key(KeyCode::Char('m')),
+            Some(Action::Media(MediaAction::Mute))
+        );
     }
 
     fn event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {

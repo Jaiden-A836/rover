@@ -155,7 +155,6 @@ pub fn chromium_args(
         "--disable-component-update".into(),
         "--disable-default-apps".into(),
         "--no-pings".into(),
-        "--mute-audio".into(),
     ];
     if headless {
         args.push("--headless=new".into());

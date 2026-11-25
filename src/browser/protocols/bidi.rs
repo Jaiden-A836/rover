@@ -118,6 +118,17 @@ pub async fn evaluate(
     context: &str,
     expression: &str,
 ) -> Result<String, RoverError> {
+    evaluate_as(client, context, expression, false).await
+}
+
+/// Evaluate a script as the user's own action, which lets the page start
+/// sound it would otherwise block.
+pub async fn evaluate_as(
+    client: &WsClient,
+    context: &str,
+    expression: &str,
+    user_activation: bool,
+) -> Result<String, RoverError> {
     let result = client
         .call(
             "script.evaluate",
@@ -125,7 +136,8 @@ pub async fn evaluate(
                 "expression": expression,
                 "target": { "context": context },
                 "awaitPromise": false,
-                "resultOwnership": "none"
+                "resultOwnership": "none",
+                "userActivation": user_activation
             }),
             Duration::from_secs(20),
         )

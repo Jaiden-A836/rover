@@ -31,6 +31,7 @@ pub async fn probe(browser: &BrowserRecord) -> Result<String, RoverError> {
         extra_args: Vec::new(),
         private_session: true,
         block_third_party_cookies: false,
+        mute_audio: false,
     };
     let html = "<!DOCTYPE html><html><head><title>Rover Test</title></head><body><h1>Hello Rover</h1><p>Readable paragraph.</p><a href=\"https://example.com/next\">Example link</a></body></html>";
     // Served from loopback because Firefox refuses to open a data: address

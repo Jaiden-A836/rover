@@ -10,7 +10,13 @@
 pub fn probe_script() -> &'static str {
     r###"(function() {
   var r = window.__roverRev || 0, t = window.__roverAt || 0;
-  return JSON.stringify({ rev: r, quiet: t ? Math.round(performance.now() - t) : 100000, on: !!window.__roverObserver });
+  var m = false;
+  try {
+    var c = window.__roverMedia;
+    if (c && c.isConnected) m = !c.paused && !c.ended;
+    else { var l = document.querySelectorAll("video,audio"); for (var i = 0; i < l.length; i++) { if (!l[i].paused && !l[i].ended) { window.__roverMedia = l[i]; m = true; break; } } }
+  } catch (e) {}
+  return JSON.stringify({ rev: r, quiet: t ? Math.round(performance.now() - t) : 100000, on: !!window.__roverObserver, media: m });
 })()"###
 }
 
@@ -310,6 +316,7 @@ pub fn scene_script() -> &'static str {
     function kindOf(el) {
       var tag = el.tagName;
       if (tag === "A") return el.href ? "link" : null;
+      if (tag === "VIDEO" || tag === "AUDIO") return "media";
       if (tag === "INPUT") {
         var t = (el.type || "text").toLowerCase();
         if (t === "hidden") return null;
@@ -581,7 +588,10 @@ pub fn scene_script() -> &'static str {
           // The poster, or else the frame the video is showing, when the page
           // lets script read it.
           var vsrc = el.poster || "";
-          if (!vsrc && el.readyState >= 2 && el.videoWidth > 0) {
+          if (el.getAttribute("data-rover-live")) {
+            // Rover is playing this one: the picture arrives as frames.
+            vsrc = "rover-video:" + ensureId(el);
+          } else if (!vsrc && el.readyState >= 2 && el.videoWidth > 0) {
             try {
               var vk = Math.min(1, 640 / el.videoWidth), vc = document.createElement("canvas");
               vc.width = Math.max(1, Math.round(el.videoWidth * vk)); vc.height = Math.max(1, Math.round(el.videoHeight * vk));

@@ -83,6 +83,9 @@ pub struct GeneralSettings {
 pub struct BrowserSettings {
     /// Launch without a visible window.
     pub headless: bool,
+    /// Start the browser with its sound off.
+    #[serde(default)]
+    pub mute_audio: bool,
     /// Directory where the browser saves downloads.
     pub download_dir: Option<String>,
 }
@@ -163,6 +166,7 @@ impl Default for Settings {
             },
             browser: BrowserSettings {
                 headless: true,
+                mute_audio: false,
                 download_dir: None,
             },
             privacy: PrivacySettings {
@@ -223,6 +227,7 @@ pub enum SettingKey {
     Wallpaper,
     Sidebar,
     Headless,
+    MuteAudio,
     DownloadDir,
     ClearHistory,
     ClearCache,
@@ -249,6 +254,7 @@ impl SettingKey {
             Self::WallpaperEnabled,
             Self::Wallpaper,
             Self::Headless,
+            Self::MuteAudio,
             Self::DownloadDir,
             Self::History,
             Self::HistoryDays,
@@ -285,6 +291,7 @@ impl SettingKey {
             Self::Wallpaper => "Wallpaper file",
             Self::Sidebar => "Sidebar",
             Self::Headless => "Headless browser",
+            Self::MuteAudio => "Mute page sound",
             Self::DownloadDir => "Download directory",
             Self::ClearHistory => "Clear history",
             Self::ClearCache => "Clear cache",
@@ -311,6 +318,7 @@ impl SettingKey {
                 | Self::WallpaperEnabled
                 | Self::Sidebar
                 | Self::Headless
+                | Self::MuteAudio
         )
     }
 }

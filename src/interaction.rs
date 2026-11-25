@@ -23,6 +23,8 @@ pub enum InteractiveKind {
     Button,
     /// A file input. Rover does not read the file.
     File,
+    /// A video or audio player. Activating it plays or pauses.
+    Media,
 }
 
 /// A user action to perform in the selected browser.

@@ -149,6 +149,46 @@ pub struct Startup {
 }
 
 /// Rover's interface state.
+/// Cache key of a player's current picture, followed by the element id.
+const VIDEO_KEY: &str = "rover-video:";
+
+/// Shown when the browser plays a video but will not hand over its picture.
+const NO_PICTURE: &str = "This site does not let Rover read the picture; sound still plays.";
+
+/// Playback of the page's video and audio.
+#[derive(Debug, Default)]
+struct Playback {
+    /// The last report from the page.
+    report: Option<crate::playback::MediaReport>,
+    /// Tab the media belongs to.
+    tab: String,
+    /// Requests that have not been answered yet.
+    in_flight: u32,
+    /// Keep asking for pictures.
+    polling: bool,
+    /// When the last request went out.
+    sent: Option<Instant>,
+    /// The page's picture cannot be read, and the user has been told.
+    tainted_told: bool,
+    /// Players whose layout was read again to get a place for their picture.
+    rescanned: std::collections::HashSet<String>,
+}
+
+impl Playback {
+    /// Time between pictures: about ten a second.
+    fn gap(&self) -> Duration {
+        Duration::from_millis(90)
+    }
+
+    /// The page says media is playing, so start asking for pictures.
+    fn hint(&mut self, tab: &str, playing: bool) {
+        if playing && !self.polling && self.in_flight == 0 {
+            self.polling = true;
+            self.tab = tab.to_string();
+        }
+    }
+}
+
 pub struct App {
     /// Local store.
     pub store: JsonStore,
@@ -235,6 +275,8 @@ pub struct App {
     raster_span: Option<(f32, f32)>,
     scene_busy: bool,
     probe_busy: bool,
+    /// Video and audio the page is playing.
+    playback: Playback,
     /// When the page layout was last read, and how many reads in a row changed it.
     scene_at: Instant,
     scene_churn: u32,
@@ -375,6 +417,7 @@ impl App {
             raster_span: None,
             scene_busy: false,
             probe_busy: false,
+            playback: Playback::default(),
             scene_at: Instant::now(),
             scene_churn: 0,
             typing: false,
@@ -516,6 +559,7 @@ impl App {
             SettingKey::Density => format!("{:?}", self.settings.interface.density).to_lowercase(),
             SettingKey::Sidebar => format!("{:?}", self.settings.interface.sidebar).to_lowercase(),
             SettingKey::Headless => on_off(self.settings.browser.headless),
+            SettingKey::MuteAudio => on_off(self.settings.browser.mute_audio),
             SettingKey::DownloadDir => self
                 .settings
                 .browser
@@ -588,6 +632,7 @@ impl App {
             }
         });
         let mut needs_draw = true;
+        let mut hangup = std::pin::pin!(hangup_signal());
         while !self.quit {
             #[cfg(debug_assertions)]
             crate::debug::beat();
@@ -601,14 +646,22 @@ impl App {
             }
             #[cfg(debug_assertions)]
             {
-                let summary = format!("mode {} tabs {}", self.mode_name(), self.tabs.tabs.len());
+                let summary = format!(
+                    "mode {} tabs {} status {:?}",
+                    self.mode_name(),
+                    self.tabs.tabs.len(),
+                    self.status
+                );
                 self.debug.roll(Instant::now(), &summary);
             }
             self.after_draw();
             self.set_window_title();
             let loading = self.is_loading();
+            self.poll_media();
             let wait = if self.typing_due.is_some() {
                 Duration::from_millis(40)
+            } else if self.playback.polling {
+                self.playback.gap()
             } else if matches!(self.mode, Mode::Prompt(_)) || loading || self.rendered_active() {
                 Duration::from_millis(500)
             } else {
@@ -624,6 +677,7 @@ impl App {
                     done = raster.recv() => Wake::Raster(done),
                     message = update.recv() => Wake::Update(message),
                     _ = idle_rx.recv() => Wake::Idle,
+                () = &mut hangup => Wake::Hangup,
                     _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
             };
@@ -654,7 +708,11 @@ impl App {
                         self.on_terminal(next);
                     }
                 }
-                Wake::Terminal(_) => {}
+                Wake::Terminal(Some(Err(_)) | None) | Wake::Hangup => {
+                    // The terminal closed (or Rover was told to stop). Leave
+                    // the loop so the browser is shut down, not orphaned.
+                    self.quit = true;
+                }
                 Wake::Engine(Some(event)) => self.on_engine(event),
                 Wake::Engine(None) => {}
                 Wake::Raster(Some(done)) => self.install_raster(done),
@@ -880,6 +938,7 @@ impl App {
             Action::Activate { new_tab } => self.activate_selection(new_tab),
             Action::PageClick { col, row, new_tab } => self.page_click(col, row, new_tab),
             Action::ToggleRendered => self.toggle_rendered(),
+            Action::Media(action) => self.media_command(None, action),
             Action::Zoom(step) => self
                 .set_zoom((self.zoom as i32 + step).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize),
             Action::ZoomReset => self.set_zoom(DEFAULT_ZOOM),
@@ -967,6 +1026,170 @@ impl App {
         }
     }
 
+    /// Control the page's media. `id` names an element, or `None` for the main one.
+    fn media_command(&mut self, id: Option<String>, action: crate::playback::MediaAction) {
+        if !self.connected {
+            return;
+        }
+        let Some(tab) = self.tabs.current().filter(|tab| !tab.is_local()) else {
+            self.status = "Open a page first.".into();
+            return;
+        };
+        let tab = tab.id.clone();
+        // A selected player takes the key; otherwise the page picks.
+        let id = id.or_else(|| self.selected_media_id());
+        self.playback.in_flight += 1;
+        self.playback.tab = tab.clone();
+        self.playback.sent = Some(Instant::now());
+        self.send(EngineCommand::Media {
+            tab,
+            id,
+            action,
+            frame: crate::playback::FRAME_WIDTH,
+        });
+    }
+
+    /// The selected link-like item, when it is a player.
+    fn selected_media_id(&self) -> Option<String> {
+        let tab = self.tabs.current()?;
+        let scene = tab.scene.as_ref()?;
+        let hit = scene.hits.get(tab.selected)?;
+        (hit.k == InteractiveKind::Media).then(|| hit.id.clone())
+    }
+
+    /// While media plays, ask for the next picture as soon as the last one is in.
+    fn poll_media(&mut self) {
+        if !self.playback.polling || self.playback.in_flight > 0 || !self.connected {
+            return;
+        }
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        if tab.id != self.playback.tab || tab.is_local() {
+            self.playback.polling = false;
+            return;
+        }
+        if self
+            .playback
+            .sent
+            .is_some_and(|sent| sent.elapsed() < self.playback.gap())
+        {
+            return;
+        }
+        let tab = tab.id.clone();
+        self.playback.in_flight += 1;
+        self.playback.sent = Some(Instant::now());
+        self.send(EngineCommand::Media {
+            tab,
+            id: None,
+            action: crate::playback::MediaAction::Poll,
+            frame: if self.rendered_active() {
+                crate::playback::FRAME_WIDTH
+            } else {
+                0
+            },
+        });
+    }
+
+    fn on_media(
+        &mut self,
+        tab: &str,
+        report: Result<crate::playback::MediaReport, String>,
+        image: Option<Arc<image::DynamicImage>>,
+        announce: bool,
+    ) {
+        self.playback.in_flight = self.playback.in_flight.saturating_sub(1);
+        let report = match report {
+            Ok(report) => report,
+            Err(message) => {
+                self.playback.polling = false;
+                if announce {
+                    self.status = format!("Media: {message}");
+                }
+                return;
+            }
+        };
+        self.playback.polling = report.playing();
+        if self.playback.polling {
+            self.playback.tab = tab.to_string();
+        }
+        if let Some(image) = image {
+            let key = format!("{VIDEO_KEY}{}", report.id);
+            self.images.insert_ready(&key, image);
+            self.show_video(tab, &report.id, &key);
+        }
+        let lost = !report.ok && self.playback.report.is_some();
+        if announce || lost || (self.playback.polling && self.status_is_media()) {
+            self.status = report.status();
+        }
+        if report.tainted && report.playing() && !self.playback.tainted_told {
+            self.playback.tainted_told = true;
+            self.status = NO_PICTURE.into();
+        } else if !report.tainted && self.status == NO_PICTURE {
+            self.status = report.status();
+        }
+        self.playback.report = Some(report);
+    }
+
+    fn status_is_media(&self) -> bool {
+        self.status.starts_with("video ") || self.status.starts_with("audio ")
+    }
+
+    /// Point the page's picture items for a player at its live frames and
+    /// repaint just that place.
+    fn show_video(&mut self, tab: &str, id: &str, key: &str) {
+        let current = self.tabs.current().is_some_and(|page| page.id == tab);
+        let Some(page) = self.tabs.tabs.iter_mut().find(|page| page.id == tab) else {
+            return;
+        };
+        let Some(scene) = page.scene.as_mut() else {
+            return;
+        };
+        let mut span: Option<(f32, f32)> = None;
+        let mut retarget = false;
+        for item in &scene.items {
+            if let crate::render::scene::Item::Image {
+                id: item_id,
+                src,
+                rect,
+                ..
+            } = item
+            {
+                if item_id == id {
+                    retarget |= src != key;
+                    span = Some(match span {
+                        Some((a, b)) => (a.min(rect.y), b.max(rect.y + rect.h)),
+                        None => (rect.y, rect.y + rect.h),
+                    });
+                }
+            }
+        }
+        if retarget {
+            // Only the first picture changes the scene. Copying it for every
+            // frame would make each finished paint look out of date.
+            for item in &mut Arc::make_mut(scene).items {
+                if let crate::render::scene::Item::Image {
+                    id: item_id, src, ..
+                } = item
+                {
+                    if item_id == id {
+                        *src = key.to_string();
+                    }
+                }
+            }
+        }
+        match span {
+            Some((a, b)) if current => self.mark_span(a, b),
+            Some(_) => {}
+            None if current && self.playback.rescanned.insert(id.to_string()) => {
+                // The page has no picture item for this player yet, because it
+                // had nothing to show when the layout was read. Read it again.
+                self.refresh_scene();
+            }
+            None => {}
+        }
+    }
+
     /// True while something on screen changes with time alone.
     fn animating(&self) -> bool {
         self.connecting
@@ -1024,7 +1247,21 @@ impl App {
             } => self.install_page(tab, state, content),
             EngineEvent::Scene { tab, scene } => self.install_scene(tab, *scene),
             EngineEvent::Typing { tab, outcome } => self.on_typing(&tab, outcome),
-            EngineEvent::Probe { tab, rev, quiet } => self.on_probe(&tab, rev, quiet),
+            EngineEvent::Probe {
+                tab,
+                rev,
+                quiet,
+                media,
+            } => {
+                self.on_probe(&tab, rev, quiet);
+                self.playback.hint(&tab, media);
+            }
+            EngineEvent::Media {
+                tab,
+                report,
+                image,
+                asked,
+            } => self.on_media(&tab, report, image, asked),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::SheetReady { url, css } => {
                 if self.fonts.insert_sheet(&url, css.as_deref()) {
@@ -1288,6 +1525,7 @@ impl App {
             extra_args: browser.extra_args.clone(),
             private_session: self.settings.privacy.private_session,
             block_third_party_cookies: self.settings.privacy.block_third_party_cookies,
+            mute_audio: self.settings.browser.mute_audio,
         };
         self.connecting = true;
         self.connected = false;
@@ -1539,6 +1777,9 @@ impl App {
                 self.status = "File uploads are not supported in the terminal.".into();
             }
             InteractiveKind::Button => self.interact(Interaction::Activate { element_id }),
+            InteractiveKind::Media => {
+                self.media_command(Some(element_id), crate::playback::MediaAction::Toggle);
+            }
         }
     }
 
@@ -1727,6 +1968,7 @@ impl App {
                     cycle_sidebar(self.settings.interface.sidebar, forward);
             }
             SettingKey::Headless => self.settings.browser.headless ^= true,
+            SettingKey::MuteAudio => self.settings.browser.mute_audio ^= true,
             SettingKey::SearchName => self.cycle_search(forward),
             _ => {}
         }
@@ -2896,6 +3138,10 @@ impl App {
                 continue;
             }
             self.images.touch(src);
+            if src.starts_with(VIDEO_KEY) {
+                // Frames arrive from the player, not from a fetch.
+                continue;
+            }
             if self.images.get(src).is_some() {
                 continue;
             }
@@ -3133,6 +3379,39 @@ enum Wake {
     /// The terminal took the last frame.
     Idle,
     Tick,
+    /// The terminal went away, or Rover was told to stop.
+    Hangup,
+}
+
+/// Completes when the terminal hangs up or Rover is asked to terminate.
+async fn hangup_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut hup), Ok(mut term)) = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = hup.recv() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
+        let (Ok(mut close), Ok(mut shutdown)) = (ctrl_close(), ctrl_shutdown()) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::future::pending::<()>().await;
 }
 
 async fn recv_engine(engine: &mut Option<EngineHandle>) -> Option<EngineEvent> {

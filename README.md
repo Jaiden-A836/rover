@@ -9,6 +9,7 @@ Rover does not implement HTML, CSS, or JavaScript. It controls a browser you cho
 - Terminal interface with keyboard and mouse support.
 - Rover paints pages itself: backgrounds, borders, rounded corners, gradients, fonts, text, and images, then shows them with Kitty, iTerm2, or Sixel graphics. Terminals without those protocols get the page as text. `f2` switches between the two.
 - Type into page fields live: click a field, or select it and press `enter`, then type. Keys, Tab, Backspace, arrows, shortcuts and pasted text go to the page as real key events.
+- Play the page's video and audio: the browser decodes and plays the sound, and Rover shows the picture in the terminal about ten to fifteen times a second. `p` plays and pauses, the arrows seek, `m` and `v`/`V` change the sound.
 - Click links, buttons, and fields on the drawn page. `j`/`k` move between them, `enter` activates, and the wheel scrolls.
 - Tabs, location bar, search, back, forward, reload, and stop.
 - Local bookmarks, history, and download records.
@@ -188,6 +189,9 @@ Websites are drawn in the browsing area under Rover's tabs and address bar. Move
 | `j`, `k`, down, up | Move between controls |
 | `pgdn`, `pgup`, space | Scroll |
 | `g`, `G` | Top, bottom |
+| `p` | Play or pause the page's video or audio |
+| left, right, `,`, `.` | Seek back or forward 5 or 10 seconds |
+| `m`, `v`, `V` | Mute, volume down, volume up |
 | `ctrl+d` | Bookmark this page |
 | `ctrl+b`, `ctrl+h`, `ctrl+j` | Bookmarks, history, downloads |
 | `s`, `o` | Settings, browsers |
@@ -202,6 +206,20 @@ In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits
 ### Typing in a page
 
 Click a text field, text area or editable area, or select it with `j`/`k` and press `enter`. The status line says "Keys go to the page". Keys then go to the page as real key presses: letters, `backspace`, `delete`, arrows, `home`/`end`, `tab`/`shift+tab` to move between fields, `enter` to submit, and `ctrl+a`/`ctrl+z` style shortcuts. Pasting in the terminal inserts the text. `esc` stops typing and removes the focus. `ctrl+l`, `ctrl+t`, `ctrl+w`, `ctrl+tab` and `f5` still work as browser shortcuts. Drop-down lists still open a one-line prompt. Password text goes straight to the browser and is never stored or logged. Checked live on Chrome, Brave, Edge, Vivaldi, Firefox and Safari on macOS; Windows and Linux are untested.
+
+### Video and audio
+
+The browser plays the media, sound included, on the computer's speakers. Rover controls the page's own `<video>` and `<audio>` elements and draws the picture from frames the browser hands over.
+
+- Select a player with `j`/`k` and press `enter` to play or pause. `p` does the same for the player you selected, else the one playing, else the biggest on the page. The status line shows `video playing 1:05 / 5:00, volume 80%`.
+- A page can start playing on its own. Rover notices and draws the frames. Browsers still block unrequested sound until you act, as they do in a window.
+- Safari does not treat a script as your action, so Rover sends a harmless Shift key press first. Only a click or key from you starts sound.
+- Pictures are read from the page's canvas. When a site's rules block that (a video from another site), Chromium and Firefox are asked for a screenshot of the video's area instead. Safari cannot, so those videos keep sound and controls but show no picture.
+- Settings has Mute page sound, which starts the browser silent (Chromium `--mute-audio`, Firefox `media.volume_scale`). Safari has no equivalent; use `m`.
+- What plays depends on the browser's codecs. An H.264 and AAC MP4 played in Chrome, Edge, Brave, Vivaldi, Firefox and Safari on macOS. Chromium builds and Firefox on Linux may lack H.264 or AAC without system codecs. Protected (DRM) video does not play in a headless browser.
+- Videos inside another site's iframe, such as most embedded players, cannot be controlled from Rover; the iframe is drawn as a still frame.
+- One frame costs the browser a small JPEG and Rover one repaint of the video's rows. Kitty, iTerm2 and WezTerm manage 12 to 18 frames a second in a 150-column window. Sixel redraws the whole visible band each frame and flickers more.
+- Checked live on macOS with Chrome, Edge, Brave, Vivaldi, Firefox and Safari (play, pause, seek, mute and volume; the cross-origin video only on Chrome), and in Terminal.app (half blocks), Kitty, WezTerm (iTerm2 graphics and Sixel) and iTerm2. Windows and Linux are untested.
 
 ## Mouse
 
@@ -275,11 +293,11 @@ Set `ROVER_DEBUG=1` to start with the stats shown. Set `ROVER_DEBUG_LOG=<file>` 
 ## Limitations
 
 - Rover does not ship a browser. It needs an installed Chromium-family browser, Firefox or Safari to run the page's HTML, CSS and JavaScript headlessly. Rover paints the result itself.
-- Supported painting: backgrounds, linear and radial gradients (any number of stops, repeating, several layers, `background-size` tiles), borders, rounded corners, outer and inset box shadows, text with text shadows, images (including lazy-loaded ones) with `object-position`, background position, size and repeat, inline SVG (with the symbols and gradients it refers to), canvas, a video's poster or current frame, form controls, same-origin and cross-origin iframes, `mask-image` (an image URL painted in the element's color, or a gradient that fades the element), `mix-blend-mode`, and the CSS filters blur, grayscale, brightness, contrast, invert and saturate on boxes and images. Closed `<details>` and `content-visibility: hidden` content are skipped like a browser skips them.
+- Supported painting: backgrounds, linear and radial gradients (any number of stops, repeating, several layers, `background-size` tiles), borders, rounded corners, outer and inset box shadows, text with text shadows, images (including lazy-loaded ones) with `object-position`, background position, size and repeat, inline SVG (with the symbols and gradients it refers to), canvas, a video's poster or live frames, form controls, same-origin and cross-origin iframes, `mask-image` (an image URL painted in the element's color, or a gradient that fades the element), `mix-blend-mode`, and the CSS filters blur, grayscale, brightness, contrast, invert and saturate on boxes and images. Closed `<details>` and `content-visibility: hidden` content are skipped like a browser skips them.
 - Web fonts: Rover reads each page's `@font-face` rules, fetches the files its text uses through the headless browser (WOFF2, WOFF, TrueType and OpenType), and paints with them. Style sheets the page cannot read from script are fetched and parsed by Rover. Only the Latin subset of a family is used, so other scripts fall back to system fonts, as do fonts Rover cannot draw (older EOT files, and variable-component `VARC` fonts). Text is also fitted to the width the browser measured for each line, so a missing font changes letter shapes but not where lines and links sit.
 - Cross-origin iframes are read from the browser's own frame target (Chromium family only). Their content is drawn, but links, fields and buttons inside them cannot be clicked from Rover. Web fonts also need the Chromium family.
 - Paint order follows CSS in layers within each stacking context: block backgrounds, floats, then inline content, with inline-blocks and flex items painted as units, and positioned elements and z-index above them. A gradient mask or blend mode on an element applies to each item inside it separately, not to the element as one flattened group.
-- Not supported: `backdrop-filter` (the translucent background still draws, but what is behind it is not blurred), conic gradients, filters on text, video playback (a single frame is drawn), and masks that use `mask-size`, `mask-position` or `mask-composite`.
+- Not supported: `backdrop-filter` (the translucent background still draws, but what is behind it is not blurred), conic gradients, filters on text, protected (DRM) video, and masks that use `mask-size`, `mask-position` or `mask-composite`.
 - Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again, from the resource cache when the address was saved.
 - Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing). When only part of the page differs, or an image arrives, Rover repaints just those rows of the painted band and keeps the rest. The selected link stays selected when the layout shifts.
 - The drawn view uses Kitty, iTerm2, or Sixel graphics when the terminal answers for them, and half blocks otherwise. `f2` switches to the text view.

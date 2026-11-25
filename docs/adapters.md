@@ -37,6 +37,8 @@ Firefox uses WebDriver BiDi on `ws://127.0.0.1:<port>/session`. Rover does not s
 
 Safari uses classic WebDriver through `/usr/bin/safaridriver -p <port>` on loopback (`src/browser/protocols/webdriver.rs`, `src/browser/adapters/safari.rs`). Safari has no headless mode, no download events and no screenshot support in this adapter. Windows are tabs, so each command first switches to the tab it targets. A refused session returns the steps in `SAFARI_SETUP`.
 
+Media control uses two optional methods. `page_script` runs one page script and returns its text; `user_action` is true when the user asked for the action, so the browser lets it start sound (CDP `userGesture`, BiDi `userActivation`; Safari gets a real Shift key press first). `capture_region` returns a JPEG of a page region and is used when the page's canvas is tainted. Both return `Unsupported` by default.
+
 Do not report a capability because a specification mentions it. Report it when this adapter handles the response.
 
 ## Reading in bulk

@@ -11,6 +11,16 @@ use std::time::Duration;
 
 /// Evaluate a script and return its JSON or string result.
 pub async fn evaluate(page: &WsClient, expression: &str) -> Result<String, RoverError> {
+    evaluate_as(page, expression, false).await
+}
+
+/// Evaluate a script as the user's own action, which lets the page start
+/// sound it would otherwise block.
+pub async fn evaluate_as(
+    page: &WsClient,
+    expression: &str,
+    user_gesture: bool,
+) -> Result<String, RoverError> {
     let result = page
         .call(
             "Runtime.evaluate",
@@ -18,6 +28,7 @@ pub async fn evaluate(page: &WsClient, expression: &str) -> Result<String, Rover
                 "expression": expression,
                 "returnByValue": true,
                 "awaitPromise": false,
+                "userGesture": user_gesture,
             }),
             Duration::from_secs(20),
         )

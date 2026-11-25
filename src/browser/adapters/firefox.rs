@@ -124,7 +124,7 @@ impl BrowserAdapter for FirefoxAdapter {
         validate_profile_dir(&request.profile_dir)?;
         fs::create_dir_all(&request.profile_dir)?;
         fs::create_dir_all(&request.download_dir)?;
-        write_prefs(&request.profile_dir)?;
+        write_prefs(&request.profile_dir, request.mute_audio)?;
         let port = free_loopback_port()?;
         let (args, rejected) = firefox_args(
             port,
@@ -259,6 +259,45 @@ impl BrowserAdapter for FirefoxAdapter {
         self.require_context(target)?;
         let text = bidi::evaluate(self.client()?, target, extraction_script()).await?;
         parse_extraction(&text)
+    }
+
+    async fn page_script(
+        &mut self,
+        target: &str,
+        script: &str,
+        user_action: bool,
+    ) -> Result<String, RoverError> {
+        self.require_context(target)?;
+        bidi::evaluate_as(self.client()?, target, script, user_action).await
+    }
+
+    async fn capture_region(
+        &mut self,
+        target: &str,
+        region: [f64; 4],
+        _max_width: u32,
+    ) -> Result<Vec<u8>, RoverError> {
+        self.require_context(target)?;
+        let [x, y, width, height] = region;
+        let result = self
+            .client()?
+            .call(
+                "browsingContext.captureScreenshot",
+                serde_json::json!({
+                    "context": target,
+                    "origin": "document",
+                    "format": { "type": "image/jpeg", "quality": 0.7 },
+                    "clip": { "type": "box", "x": x, "y": y, "width": width, "height": height },
+                }),
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        let data = result
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| RoverError::Protocol("Firefox sent no picture".into()))?;
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+            .map_err(|_| RoverError::Protocol("the picture was not readable".into()))
     }
 
     async fn page_probe(&mut self, target: &str) -> Result<String, RoverError> {
@@ -417,9 +456,18 @@ impl Drop for FirefoxAdapter {
     }
 }
 
-fn write_prefs(profile: &Path) -> Result<(), RoverError> {
+fn write_prefs(profile: &Path, mute_audio: bool) -> Result<(), RoverError> {
     let path = profile.join("prefs.js");
     let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    // The sound level follows the setting on every launch.
+    existing = existing
+        .lines()
+        .filter(|line| !line.contains("media.volume_scale"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    if mute_audio {
+        existing.push_str("user_pref(\"media.volume_scale\", \"0.0\");\n");
+    }
     const PREFS: &[(&str, &str)] = &[
         ("remote.active-protocols", "2"),
         ("browser.shell.checkDefaultBrowser", "false"),
@@ -434,4 +482,25 @@ fn write_prefs(profile: &Path) -> Result<(), RoverError> {
     }
     fs::write(path, existing)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sound_follows_the_setting_on_every_launch() {
+        let dir = std::env::temp_dir().join(format!("rover-prefs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        write_prefs(&dir, true).unwrap();
+        let muted = fs::read_to_string(dir.join("prefs.js")).unwrap();
+        assert!(muted.contains("media.volume_scale"));
+        assert!(muted.contains("remote.active-protocols"));
+        write_prefs(&dir, false).unwrap();
+        let loud = fs::read_to_string(dir.join("prefs.js")).unwrap();
+        assert!(!loud.contains("media.volume_scale"));
+        assert_eq!(loud.matches("remote.active-protocols").count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

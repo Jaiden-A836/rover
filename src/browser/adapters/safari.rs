@@ -338,6 +338,29 @@ impl BrowserAdapter for SafariAdapter {
         parse_extraction(&text)
     }
 
+    async fn page_script(
+        &mut self,
+        target: &str,
+        script: &str,
+        user_action: bool,
+    ) -> Result<String, RoverError> {
+        if user_action {
+            // Safari does not count a script as the user's action, and refuses
+            // sound until the page has had real input. A Shift press is real
+            // input that no page acts on.
+            self.select(target).await?;
+            let shift = "\u{e008}";
+            let _ = self
+                .session()?
+                .perform(vec![key_source(vec![
+                    serde_json::json!({ "type": "keyDown", "value": shift }),
+                    serde_json::json!({ "type": "keyUp", "value": shift }),
+                ])])
+                .await;
+        }
+        self.run(target, script).await
+    }
+
     async fn page_probe(&mut self, target: &str) -> Result<String, RoverError> {
         self.run(target, crate::render::script::probe_script())
             .await

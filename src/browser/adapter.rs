@@ -112,6 +112,33 @@ pub trait BrowserAdapter: Send {
         Err(RoverError::Unsupported("typing into pages"))
     }
 
+    /// Run one page script and return its text result. Used to control the
+    /// media a page holds.
+    ///
+    /// `user_action` marks a script that does what the user just asked, so the
+    /// browser lets it start sound.
+    async fn page_script(
+        &mut self,
+        _target: &str,
+        _script: &str,
+        _user_action: bool,
+    ) -> Result<String, RoverError> {
+        Err(RoverError::Unsupported("playing media"))
+    }
+
+    /// Picture of a region of the page, as JPEG bytes, no wider than `max_width`.
+    ///
+    /// The region is in page pixels. Used for video the page does not let
+    /// script read.
+    async fn capture_region(
+        &mut self,
+        _target: &str,
+        _region: [f64; 4],
+        _max_width: u32,
+    ) -> Result<Vec<u8>, RoverError> {
+        Err(RoverError::Unsupported("reading a video picture"))
+    }
+
     /// Scroll the browser window. The terminal view also scrolls locally.
     async fn scroll(&mut self, target: &str, delta_y: i32) -> Result<(), RoverError>;
 

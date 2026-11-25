@@ -277,7 +277,7 @@ async fn run(
         }
         // Pages, clicks and scenes go before downloads of pictures and fonts.
         let index = queue.iter().position(|c| !is_bulk(c)).unwrap_or(0);
-        let Some(mut command) = queue.remove(index) else {
+        let Some(command) = queue.remove(index) else {
             continue;
         };
         if let Some(tab) = navigating(&command) {
@@ -297,9 +297,6 @@ async fn run(
                     }
                 }
             }
-        }
-        if let Some(rest) = split_bulk(&mut command) {
-            queue.push_front(rest);
         }
         match command {
             EngineCommand::Shutdown => {
@@ -389,35 +386,6 @@ fn navigating(command: &EngineCommand) -> Option<&str> {
         | EngineCommand::Forward { tab }
         | EngineCommand::Reload { tab }
         | EngineCommand::CloseTab { tab } => Some(tab),
-        _ => None,
-    }
-}
-
-/// Keep one download in `command` and return the rest, so other work can run
-/// between downloads.
-fn split_bulk(command: &mut EngineCommand) -> Option<EngineCommand> {
-    match command {
-        EngineCommand::FetchFonts { tab, sheets, fonts } if sheets.len() + fonts.len() > 1 => {
-            if sheets.len() > 1 {
-                Some(EngineCommand::FetchFonts {
-                    tab: tab.clone(),
-                    sheets: sheets.split_off(1),
-                    fonts: std::mem::take(fonts),
-                })
-            } else if sheets.len() == 1 {
-                Some(EngineCommand::FetchFonts {
-                    tab: tab.clone(),
-                    sheets: Vec::new(),
-                    fonts: std::mem::take(fonts),
-                })
-            } else {
-                Some(EngineCommand::FetchFonts {
-                    tab: tab.clone(),
-                    sheets: Vec::new(),
-                    fonts: fonts.split_off(1),
-                })
-            }
-        }
         _ => None,
     }
 }
@@ -545,25 +513,37 @@ async fn dispatch(
         }
         EngineCommand::FetchFonts { tab, sheets, fonts } => {
             let target = target_of(tabs, &tab)?;
+            let jobs: Vec<(String, String)> = sheets
+                .iter()
+                .chain(fonts.iter())
+                .map(|url| (String::new(), url.clone()))
+                .collect();
+            let mut results = adapter.read_images(&target, jobs).await.into_iter();
             for url in sheets {
-                let css = read_one(adapter, &target, "", &url)
-                    .await
-                    .ok()
+                let css = results
+                    .next()
+                    .and_then(|(_, result)| result.ok())
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
                 let _ = events.send(EngineEvent::SheetReady { url, css });
             }
-            for url in fonts {
-                let bytes = read_one(adapter, &target, "", &url).await.ok();
-                let data = match bytes {
-                    Some(bytes) => {
-                        tokio::task::spawn_blocking(move || crate::render::fonts::to_sfnt(&bytes))
-                            .await
-                            .ok()
-                            .flatten()
-                    }
-                    None => None,
-                };
-                let _ = events.send(EngineEvent::FontReady { url, data });
+            let converted = futures_util::future::join_all(fonts.into_iter().map(|url| {
+                let bytes = results.next().and_then(|(_, result)| result.ok());
+                async move {
+                    let data = match bytes {
+                        Some(bytes) => tokio::task::spawn_blocking(move || {
+                            crate::render::fonts::to_sfnt(&bytes)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    };
+                    EngineEvent::FontReady { url, data }
+                }
+            }))
+            .await;
+            for event in converted {
+                let _ = events.send(event);
             }
         }
         EngineCommand::SetDownloadDir { path } => {
@@ -582,21 +562,6 @@ async fn dispatch(
         EngineCommand::Launch { .. } | EngineCommand::Health | EngineCommand::Shutdown => {}
     }
     Ok(())
-}
-
-async fn read_one(
-    adapter: &mut dyn crate::browser::adapter::BrowserAdapter,
-    target: &str,
-    id: &str,
-    src: &str,
-) -> Result<Vec<u8>, RoverError> {
-    match adapter.read_image(target, id, src).await {
-        Err(err) if err.to_string().contains("still loading") => {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            adapter.read_image(target, id, src).await
-        }
-        other => other,
-    }
 }
 
 async fn decode_ready(src: String, bytes: Vec<u8>) -> EngineEvent {

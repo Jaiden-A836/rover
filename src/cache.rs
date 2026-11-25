@@ -173,6 +173,7 @@ mod paint_cache_tests {
     use image::DynamicImage;
     use std::sync::Arc;
 
+    #[allow(clippy::unwrap_used)]
     fn shot(url: &str, side: u32) -> PaintSnapshot {
         PaintSnapshot {
             url: url.into(),

@@ -11,7 +11,7 @@ use crate::error::RoverError;
 use crate::interaction::Interaction;
 use crate::media;
 use image::DynamicImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -264,7 +264,43 @@ async fn run(
 ) {
     let mut adapter: Option<Box<dyn crate::browser::adapter::BrowserAdapter>> = None;
     let mut tabs: HashMap<String, String> = HashMap::new();
-    while let Some(command) = commands.recv().await {
+    let mut queue: VecDeque<EngineCommand> = VecDeque::new();
+    loop {
+        if queue.is_empty() {
+            match commands.recv().await {
+                Some(command) => queue.push_back(command),
+                None => break,
+            }
+        }
+        while let Ok(command) = commands.try_recv() {
+            queue.push_back(command);
+        }
+        // Pages, clicks and scenes go before downloads of pictures and fonts.
+        let index = queue.iter().position(|c| !is_bulk(c)).unwrap_or(0);
+        let Some(mut command) = queue.remove(index) else {
+            continue;
+        };
+        if let Some(tab) = navigating(&command) {
+            // Downloads queued for the page being left are no longer wanted.
+            let (dropped, kept): (Vec<_>, Vec<_>) = queue
+                .drain(..)
+                .partition(|c| is_bulk(c) && bulk_tab(c) == Some(tab));
+            queue.extend(kept);
+            for command in dropped {
+                if let EngineCommand::FetchImages { images, .. } = command {
+                    for (_, src) in images {
+                        let _ = events.send(EngineEvent::ImageReady {
+                            src,
+                            image: None,
+                            error: Some("the page changed before this picture loaded".into()),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(rest) = split_bulk(&mut command) {
+            queue.push_front(rest);
+        }
         match command {
             EngineCommand::Shutdown => {
                 if let Some(mut adapter) = adapter.take() {
@@ -332,6 +368,68 @@ async fn run(
     }
 }
 
+fn is_bulk(command: &EngineCommand) -> bool {
+    matches!(
+        command,
+        EngineCommand::FetchImages { .. } | EngineCommand::FetchFonts { .. }
+    )
+}
+
+fn bulk_tab(command: &EngineCommand) -> Option<&str> {
+    match command {
+        EngineCommand::FetchImages { tab, .. } | EngineCommand::FetchFonts { tab, .. } => {
+            Some(tab)
+        }
+        _ => None,
+    }
+}
+
+fn navigating(command: &EngineCommand) -> Option<&str> {
+    match command {
+        EngineCommand::Navigate { tab, .. }
+        | EngineCommand::Back { tab }
+        | EngineCommand::Forward { tab }
+        | EngineCommand::Reload { tab }
+        | EngineCommand::CloseTab { tab } => Some(tab),
+        _ => None,
+    }
+}
+
+/// Keep one download in `command` and return the rest, so other work can run
+/// between downloads.
+fn split_bulk(command: &mut EngineCommand) -> Option<EngineCommand> {
+    match command {
+        EngineCommand::FetchImages { tab, images } if images.len() > 1 => {
+            Some(EngineCommand::FetchImages {
+                tab: tab.clone(),
+                images: images.split_off(1),
+            })
+        }
+        EngineCommand::FetchFonts { tab, sheets, fonts } if sheets.len() + fonts.len() > 1 => {
+            if sheets.len() > 1 {
+                Some(EngineCommand::FetchFonts {
+                    tab: tab.clone(),
+                    sheets: sheets.split_off(1),
+                    fonts: std::mem::take(fonts),
+                })
+            } else if sheets.len() == 1 {
+                Some(EngineCommand::FetchFonts {
+                    tab: tab.clone(),
+                    sheets: Vec::new(),
+                    fonts: std::mem::take(fonts),
+                })
+            } else {
+                Some(EngineCommand::FetchFonts {
+                    tab: tab.clone(),
+                    sheets: Vec::new(),
+                    fonts: fonts.split_off(1),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn dispatch(
     adapter: &mut dyn crate::browser::adapter::BrowserAdapter,
     tabs: &mut HashMap<String, String>,
@@ -349,7 +447,7 @@ async fn dispatch(
                 title: info.title.clone(),
             });
             if url.is_some() {
-                publish_page(adapter, &info.target_id, &tab, events).await?;
+                publish_loading_page(adapter, &info.target_id, &tab, events).await?;
             }
         }
         EngineCommand::CloseTab { tab } => {
@@ -366,22 +464,22 @@ async fn dispatch(
         EngineCommand::Navigate { tab, url } => {
             let target = target_of(tabs, &tab)?;
             adapter.open_url(&target, &url).await?;
-            publish_page(adapter, &target, &tab, events).await?;
+            publish_loading_page(adapter, &target, &tab, events).await?;
         }
         EngineCommand::Back { tab } => {
             let target = target_of(tabs, &tab)?;
             adapter.back(&target).await?;
-            publish_page(adapter, &target, &tab, events).await?;
+            publish_loading_page(adapter, &target, &tab, events).await?;
         }
         EngineCommand::Forward { tab } => {
             let target = target_of(tabs, &tab)?;
             adapter.forward(&target).await?;
-            publish_page(adapter, &target, &tab, events).await?;
+            publish_loading_page(adapter, &target, &tab, events).await?;
         }
         EngineCommand::Reload { tab } => {
             let target = target_of(tabs, &tab)?;
             adapter.reload(&target).await?;
-            publish_page(adapter, &target, &tab, events).await?;
+            publish_loading_page(adapter, &target, &tab, events).await?;
         }
         EngineCommand::Stop { tab } => {
             if let Some(target) = tabs.get(&tab) {
@@ -522,6 +620,21 @@ async fn decode_ready(src: String, bytes: Vec<u8>) -> EngineEvent {
             error: Some("image decoding stopped".into()),
         },
     }
+}
+
+/// Publish a page as soon as it can be read, then once more if it finishes
+/// loading shortly after, so late content shows without holding the first view.
+async fn publish_loading_page(
+    adapter: &mut dyn crate::browser::adapter::BrowserAdapter,
+    target: &str,
+    tab: &str,
+    events: &mpsc::UnboundedSender<EngineEvent>,
+) -> Result<(), RoverError> {
+    publish_page(adapter, target, tab, events).await?;
+    if adapter.settle(target, Duration::from_millis(1500)).await {
+        publish_page(adapter, target, tab, events).await?;
+    }
+    Ok(())
 }
 
 async fn publish_page(

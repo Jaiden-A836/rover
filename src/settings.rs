@@ -71,6 +71,9 @@ pub struct GeneralSettings {
     pub homepage: String,
     /// What to open once a browser is connected.
     pub startup: StartupBehavior,
+    /// Reopen the tabs that were open when Rover last closed.
+    #[serde(default = "enabled")]
+    pub restore_tabs: bool,
     /// Id of the preferred browser record.
     pub default_browser_id: Option<String>,
 }
@@ -155,6 +158,7 @@ impl Default for Settings {
                 search_template: "https://duckduckgo.com/?q={query}".into(),
                 homepage: "rover://welcome".into(),
                 startup: StartupBehavior::Homepage,
+                restore_tabs: true,
                 default_browser_id: None,
             },
             browser: BrowserSettings {
@@ -203,6 +207,7 @@ pub enum SettingKey {
     SearchTemplate,
     Homepage,
     Startup,
+    RestoreTabs,
     DefaultBrowser,
     History,
     HistoryDays,
@@ -233,6 +238,7 @@ impl SettingKey {
             Self::SearchTemplate,
             Self::Homepage,
             Self::Startup,
+            Self::RestoreTabs,
             Self::DefaultBrowser,
             Self::Theme,
             Self::Density,
@@ -263,6 +269,7 @@ impl SettingKey {
             Self::SearchTemplate => "Search URL",
             Self::Homepage => "Homepage",
             Self::Startup => "Startup",
+            Self::RestoreTabs => "Restore tabs",
             Self::DefaultBrowser => "Default browser",
             Self::History => "Record history",
             Self::HistoryDays => "History retention",

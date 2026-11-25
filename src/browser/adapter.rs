@@ -34,6 +34,12 @@ pub trait BrowserAdapter: Send {
     /// Open a tab. `url` is `None` for a blank tab.
     async fn create_tab(&mut self, url: Option<&str>) -> Result<TabInfo, RoverError>;
 
+    /// Wait up to `limit` for the page to finish loading. Returns whether it did.
+    /// Adapters that cannot tell report `false`, which skips the follow-up read.
+    async fn settle(&mut self, _target: &str, _limit: std::time::Duration) -> bool {
+        false
+    }
+
     /// Close a tab.
     async fn close_tab(&mut self, target: &str) -> Result<(), RoverError>;
 

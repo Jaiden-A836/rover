@@ -46,19 +46,60 @@ pub async fn navigate(page: &WsClient, url: &str) -> Result<Option<String>, Rove
         .map(ToString::to_string))
 }
 
-/// Wait for a load event. A timeout is not a failure; the page may still be usable.
-pub async fn wait_for_load(page: &mut WsClient) {
-    let _ = page
+fn method_of(event: &Value) -> Option<&str> {
+    event.get("method").and_then(Value::as_str)
+}
+
+/// Wait until a navigation is readable: the document has parsed, or the page
+/// finished loading. Pictures and scripts that are still arriving are picked
+/// up later, so a slow page never holds the first view back. A timeout is not
+/// a failure; the page may still be usable. Returns whether `load` fired.
+pub async fn wait_for_load(page: &mut WsClient) -> bool {
+    let first = page
         .wait_for(
             |event| {
                 matches!(
-                    event.get("method").and_then(Value::as_str),
-                    Some("Page.loadEventFired" | "Page.frameStoppedLoading")
+                    method_of(event),
+                    Some("Page.domContentEventFired" | "Page.loadEventFired")
                 )
             },
-            Duration::from_secs(12),
+            Duration::from_secs(10),
         )
         .await;
+    match first {
+        Some(event) if method_of(&event) == Some("Page.loadEventFired") => true,
+        // Quick pages finish right after parsing; give them a moment.
+        Some(_) => wait_for_finish(page, Duration::from_millis(250)).await,
+        None => false,
+    }
+}
+
+/// Wait up to `limit` for the `load` event.
+pub async fn wait_for_finish(page: &mut WsClient, limit: Duration) -> bool {
+    page.wait_for(
+        |event| method_of(event) == Some("Page.loadEventFired"),
+        limit,
+    )
+    .await
+    .is_some()
+}
+
+/// After a script ran, wait only if it started a navigation.
+pub async fn wait_for_navigation(page: &mut WsClient) {
+    let started = page
+        .wait_for(
+            |event| {
+                matches!(
+                    method_of(event),
+                    Some("Page.frameStartedLoading" | "Page.frameRequestedNavigation")
+                )
+            },
+            Duration::from_millis(150),
+        )
+        .await;
+    if started.is_some() {
+        wait_for_load(page).await;
+    }
 }
 
 /// Read history flags and the entry ids for back and forward.

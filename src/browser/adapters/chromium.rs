@@ -264,6 +264,7 @@ impl BrowserAdapter for ChromiumAdapter {
         let _ = page
             .call("Page.enable", json!({}), Duration::from_secs(5))
             .await;
+        page.drain();
         let error = cdp::navigate(page, url).await?;
         cdp::wait_for_load(page).await;
         self.read_state(target, error).await
@@ -279,6 +280,7 @@ impl BrowserAdapter for ChromiumAdapter {
 
     async fn reload(&mut self, target: &str) -> Result<PageState, RoverError> {
         let page = self.page_mut(target)?;
+        page.drain();
         page.call(
             "Page.reload",
             json!({ "ignoreCache": false }),
@@ -379,9 +381,21 @@ impl BrowserAdapter for ChromiumAdapter {
     ) -> Result<PageState, RoverError> {
         let script = interaction_script(action)?;
         let page = self.page_mut(target)?;
+        page.drain();
         let _ = cdp::evaluate(page, &script).await?;
-        cdp::wait_for_load(page).await;
+        cdp::wait_for_navigation(page).await;
         self.read_state(target, None).await
+    }
+
+    async fn settle(&mut self, target: &str, limit: Duration) -> bool {
+        let Ok(page) = self.page_mut(target) else {
+            return false;
+        };
+        // Already complete: the read before this one saw the finished page.
+        match cdp::evaluate(page, "document.readyState").await {
+            Ok(state) if state.trim_matches('"') == "complete" => false,
+            _ => cdp::wait_for_finish(page, limit).await,
+        }
     }
 
     async fn scroll(&mut self, target: &str, delta_y: i32) -> Result<(), RoverError> {
@@ -490,6 +504,7 @@ impl ChromiumAdapter {
                 "there is no history in that direction".into(),
             ));
         };
+        page.drain();
         page.call(
             "Page.navigateToHistoryEntry",
             json!({ "entryId": entry_id }),

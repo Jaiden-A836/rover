@@ -1447,6 +1447,7 @@ fn setting_section(key: SettingKey) -> &'static str {
         | SettingKey::SearchTemplate
         | SettingKey::Homepage
         | SettingKey::Startup
+        | SettingKey::RestoreTabs
         | SettingKey::DefaultBrowser => "General",
         SettingKey::Theme | SettingKey::Density | SettingKey::Sidebar => "Appearance",
         SettingKey::HomeLayout

@@ -238,6 +238,8 @@ pub struct App {
     pub lightbox: Option<String>,
     scene_tried: std::collections::HashSet<String>,
     paint_cache: crate::cache::PaintCache,
+    /// Tabs still loading from the saved session.
+    restore_pending: usize,
     picker_dir: PathBuf,
     picker_entries: Vec<PathBuf>,
     picker_index: usize,
@@ -361,6 +363,7 @@ impl App {
             lightbox: None,
             scene_tried: std::collections::HashSet::new(),
             paint_cache: crate::cache::PaintCache::new(6, 96 << 20),
+            restore_pending: 0,
             picker_dir: PathBuf::new(),
             picker_entries: Vec::new(),
             picker_index: 0,
@@ -457,6 +460,7 @@ impl App {
             SettingKey::SearchTemplate => self.settings.general.search_template.clone(),
             SettingKey::Homepage => self.settings.general.homepage.clone(),
             SettingKey::Startup => format!("{:?}", self.settings.general.startup).to_lowercase(),
+            SettingKey::RestoreTabs => on_off(self.settings.general.restore_tabs),
             SettingKey::DefaultBrowser => self
                 .settings
                 .general
@@ -925,24 +929,36 @@ impl App {
     }
 
     fn open_startup(&mut self) {
+        let wanted = self.settings.general.restore_tabs && !self.settings.privacy.private_session;
+        if wanted || self.settings.general.startup == StartupBehavior::Restore {
+            let session = self.store.load_session().unwrap_or_default();
+            if !session.tabs.is_empty() {
+                // Hold the saved session until these tabs have loaded, so a
+                // half-restored set never replaces the full one.
+                self.restore_pending = session.tabs.len();
+                for tab in session.tabs {
+                    self.navigate(tab.url, true);
+                }
+                return;
+            }
+        }
         match self.settings.general.startup {
-            StartupBehavior::Homepage => {
+            StartupBehavior::Homepage | StartupBehavior::Restore => {
                 let homepage = self.settings.general.homepage.clone();
                 if !is_internal(&homepage) && homepage != "about:blank" {
                     self.navigate(homepage, false);
                 }
             }
             StartupBehavior::Blank => self.new_tab(),
-            StartupBehavior::Restore => {
-                let session = self.store.load_session().unwrap_or_default();
-                if session.tabs.is_empty() {
-                    return;
-                }
-                for tab in session.tabs {
-                    self.navigate(tab.url, true);
-                }
-            }
         }
+    }
+
+    /// Write the open tabs for the next launch.
+    fn save_session(&mut self) {
+        if self.settings.privacy.private_session || self.restore_pending > 0 {
+            return;
+        }
+        let _ = self.store.save_session(&self.tabs.session_snapshot());
     }
 
     fn navigate(&mut self, raw: String, new_tab: bool) {
@@ -1480,6 +1496,7 @@ impl App {
                 self.settings.general.startup =
                     cycle_startup(self.settings.general.startup, forward);
             }
+            SettingKey::RestoreTabs => self.settings.general.restore_tabs ^= true,
             SettingKey::DefaultBrowser => self.cycle_default_browser(forward),
             SettingKey::History => self.settings.privacy.history_enabled ^= true,
             SettingKey::ClearCookies => self.settings.privacy.clear_cookies_on_exit ^= true,
@@ -1896,7 +1913,8 @@ impl App {
             );
             let _ = self.store.save_history(&self.history);
         }
-        let _ = self.store.save_session(&self.tabs.session_snapshot());
+        self.restore_pending = self.restore_pending.saturating_sub(1);
+        self.save_session();
         self.request_images(&id, &content);
         self.page_cache.insert(state.url.clone(), content);
         if let Some(error) = state.error {
@@ -2762,6 +2780,7 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        self.save_session();
         if self.settings.privacy.clear_cookies_on_exit && self.connected {
             self.send(EngineCommand::ClearCookies);
             tokio::time::sleep(Duration::from_millis(400)).await;

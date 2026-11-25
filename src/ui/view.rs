@@ -1476,20 +1476,55 @@ fn browser_view(app: &App) -> Vec<String> {
     for (index, browser) in app.browsers.iter().enumerate() {
         let marker = if index == app.browser_index { ">" } else { " " };
         let current = if app.active_browser.as_deref() == Some(browser.id.as_str()) {
-            " connected"
+            "  in use"
         } else {
             ""
         };
+        let inspection = app.updates.inspection(&browser.id);
+        let version = inspection
+            .and_then(|found| found.version.as_ref())
+            .map_or_else(
+                || {
+                    if inspection.is_some() {
+                        "version unknown".into()
+                    } else {
+                        "reading...".into()
+                    }
+                },
+                ToString::to_string,
+            );
+        let status = app
+            .updates
+            .status(browser)
+            .map_or_else(String::new, |status| format!("  {}", status.label()));
         lines.push(format!(
-            "{marker} {}  {}  {}{current}",
+            "{marker} {}  {version}{status}{current}  {}",
             browser.name,
-            browser.family.label(),
             browser.executable.display()
         ));
     }
-    lines.push(String::new());
-    lines.push("Click selects a row. a adds a path. p sets a profile directory.".into());
+    let width = usize::from(app.content_width).max(30);
+    let mut notes = vec![String::new()];
+    notes.extend(update_details(app));
+    notes.push(String::new());
+    notes.push("Enter uses a browser. a adds a path. p sets a profile directory.".into());
+    notes.push(
+        "c checks for updates. y copies the update command. u opens the browser's own update page."
+            .into(),
+    );
+    notes.push(
+        "c is the only time Rover contacts a browser vendor: versionhistory.googleapis.com for \
+         Chrome, product-details.mozilla.org for Firefox. It never does in a private session."
+            .into(),
+    );
+    notes.push(
+        "Rover never installs or changes a browser. Update it any way you normally do.".into(),
+    );
+    for note in notes {
+        lines.extend(wrap_words(&note, width));
+    }
     if app.connected {
+        lines.push(String::new());
         lines.push("Capabilities of the connected browser:".into());
         for (name, enabled) in app.capabilities.entries() {
             lines.push(format!(
@@ -1499,6 +1534,100 @@ fn browser_view(app: &App) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Break `text` into lines of at most `width` characters at spaces. Leading
+/// spaces carry over to every line, so an indented note stays indented.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let indent: String = text.chars().take_while(|c| *c == ' ').collect();
+    let mut lines = Vec::new();
+    let mut line = indent.clone();
+    for word in text.trim_start().split(' ') {
+        let used = line.chars().count();
+        let blank = line.len() == indent.len();
+        if !blank && used + 1 + word.chars().count() > width {
+            lines.push(std::mem::replace(&mut line, indent.clone()));
+        }
+        if line.len() > indent.len() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.push(line);
+    lines
+}
+
+/// The selected browser's install source and what to do about an update.
+fn update_details(app: &App) -> Vec<String> {
+    let Some(browser) = app.browsers.get(app.browser_index) else {
+        return Vec::new();
+    };
+    let Some(found) = app.updates.inspection(&browser.id) else {
+        return vec![format!("{}: reading what is installed...", browser.name)];
+    };
+    let how = match found.source {
+        crate::browser::update::source::InstallSource::SelfUpdating => {
+            "installed directly from the vendor and updates itself".to_string()
+        }
+        crate::browser::update::source::InstallSource::Unknown => {
+            "Rover cannot tell how it was installed".to_string()
+        }
+        _ => format!("installed through {}", found.source.label()),
+    };
+    let mut lines = vec![format!("{}: {how}", browser.name)];
+    if let Some(status) = app.updates.status(browser) {
+        match &status {
+            crate::browser::update::Status::CheckFailed(reason) => {
+                lines.push(format!("Update check failed: {reason}."));
+            }
+            crate::browser::update::Status::Unsupported => lines.push(
+                "Rover cannot look up the newest version of this browser. Updating it still works the usual way."
+                    .into(),
+            ),
+            crate::browser::update::Status::Available { facilitated: false, .. } => lines.push(
+                "A newer version exists, but Rover cannot tell how to update this install, so it only gives general steps."
+                    .into(),
+            ),
+            _ => {}
+        }
+    }
+    // Brave numbers its releases differently from the Chromium it reports, so
+    // the two cannot be compared.
+    if let (true, Some(installed)) = (
+        app.connected
+            && app.active_browser.as_deref() == Some(browser.id.as_str())
+            && found.product != crate::browser::update::product::Product::Brave,
+        found.version.as_ref(),
+    ) {
+        if !app.browser_version.is_empty()
+            && crate::browser::update::version::Version::parse(
+                app.browser_version.rsplit('/').next().unwrap_or_default(),
+            )
+            .is_some_and(|running| &running < installed)
+        {
+            lines.push(format!(
+                "Rover is running {}; version {installed} is installed. Press Enter to reconnect and use it.",
+                app.browser_version
+            ));
+        }
+    }
+    lines.extend(found.guidance.lines.iter().map(|line| format!("  {line}")));
+    lines
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_words;
+
+    #[test]
+    fn wraps_at_spaces_and_keeps_the_indent() {
+        let lines = wrap_words("  one two three four", 12);
+        assert_eq!(lines, ["  one two", "  three four"]);
+        assert!(wrap_words("", 10) == [""]);
+        // A word longer than the width stays whole on its own line.
+        assert_eq!(wrap_words("aaaaaaaaaaaa b", 5), ["aaaaaaaaaaaa", "b"]);
+        assert!(wrap_words("some words here", 80).len() == 1);
+    }
 }
 
 fn render_line(line: &VisualLine, selected: bool, hovered: bool, theme: &Theme) -> Line<'static> {

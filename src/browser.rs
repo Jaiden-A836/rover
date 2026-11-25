@@ -13,6 +13,7 @@ pub mod profile;
 pub mod protocols;
 pub mod runtime;
 pub mod types;
+pub mod update;
 
 pub use capabilities::Capabilities;
 pub use types::{BrowserFamily, BrowserRecord, BrowserSource, LaunchRequest, PageState};

@@ -102,6 +102,12 @@ pub enum Action {
     BrowserPick(usize),
     /// Use the selected browser.
     BrowserConnect,
+    /// Look up the newest version of the installed browsers.
+    BrowserCheckUpdates,
+    /// Copy the selected browser's update command.
+    BrowserCopyUpdate,
+    /// Open the selected browser's own update page.
+    BrowserOpenUpdater,
     /// Move the wallpaper picker.
     PickerMove(i32),
     /// Open the picker selection.
@@ -274,6 +280,9 @@ fn browser_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Enter => Some(Action::BrowserConnect),
         KeyCode::Char('a') => Some(Action::BrowserAdd),
         KeyCode::Char('p') => Some(Action::BrowserProfile),
+        KeyCode::Char('c') => Some(Action::BrowserCheckUpdates),
+        KeyCode::Char('y') => Some(Action::BrowserCopyUpdate),
+        KeyCode::Char('u') => Some(Action::BrowserOpenUpdater),
         _ => None,
     }
 }

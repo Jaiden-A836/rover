@@ -203,6 +203,8 @@ pub struct App {
     pub settings_index: usize,
     /// Browser-list cursor.
     pub browser_index: usize,
+    /// Installed engines, their versions and update advice.
+    pub updates: crate::browser::update::board::UpdateBoard,
     /// Sidebar cursor.
     pub sidebar_index: usize,
     /// Sidebar filter.
@@ -338,6 +340,7 @@ impl App {
             content_height: 24,
             settings_index: 0,
             browser_index,
+            updates: crate::browser::update::board::UpdateBoard::default(),
             sidebar_index: 0,
             sidebar_filter: String::new(),
             active_browser: selected.as_ref().map(|browser| browser.id.clone()),
@@ -571,10 +574,12 @@ impl App {
             let wake = {
                 let engine = &mut self.engine;
                 let raster = &mut self.raster_rx;
+                let update = &mut self.updates.rx;
                 tokio::select! {
                     event = events.recv() => Wake::Terminal(event),
                     engine = recv_engine(engine) => Wake::Engine(engine),
                     done = raster.recv() => Wake::Raster(done),
+                    message = update.recv() => Wake::Update(message),
                     _ = idle_rx.recv() => Wake::Idle,
                     _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
@@ -597,6 +602,17 @@ impl App {
                 Wake::Engine(None) => {}
                 Wake::Raster(Some(done)) => self.install_raster(done),
                 Wake::Raster(None) => {}
+                Wake::Update(Some(message)) => {
+                    let checked = matches!(
+                        message,
+                        crate::browser::update::board::UpdateMsg::Checked(_)
+                    );
+                    self.updates.apply(message, &self.browsers);
+                    if checked {
+                        self.status = "Update check finished.".into();
+                    }
+                }
+                Wake::Update(None) => {}
                 Wake::Idle => while idle_rx.try_recv().is_ok() {},
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
@@ -815,6 +831,9 @@ impl App {
                 }
             }
             Action::BrowserConnect => self.connect_selected_browser(),
+            Action::BrowserCheckUpdates => self.check_updates(),
+            Action::BrowserCopyUpdate => self.copy_update_command(),
+            Action::BrowserOpenUpdater => self.open_updater(),
             Action::PickerMove(delta) => self.picker_move(delta),
             Action::PickerOpen => self.picker_open(),
             Action::PickerPick(index) => {
@@ -1449,6 +1468,67 @@ impl App {
                 self.status = "Bookmark added.".into();
             }
             Err(err) => self.fail(err.to_string()),
+        }
+    }
+
+    /// Look up the newest versions. This is the only thing in Rover that
+    /// contacts a browser vendor, and only when the user asks.
+    fn check_updates(&mut self) {
+        match self
+            .updates
+            .check(self.settings.privacy.private_session, &self.browsers)
+        {
+            Ok(hosts) => {
+                self.status = format!("Checking for updates. Contacting {}.", hosts.join(" and "));
+            }
+            Err(refusal) => self.status = refusal.message().into(),
+        }
+    }
+
+    fn selected_guidance(&self) -> Option<crate::browser::update::guidance::Guidance> {
+        let browser = self.browsers.get(self.browser_index)?;
+        self.updates
+            .inspection(&browser.id)
+            .map(|found| found.guidance.clone())
+    }
+
+    fn copy_update_command(&mut self) {
+        let Some(guidance) = self.selected_guidance() else {
+            self.status = "Still reading the installed browsers.".into();
+            return;
+        };
+        let Some(command) = guidance.command() else {
+            self.status = "No command for this browser. Read the steps below, or press u.".into();
+            return;
+        };
+        match copy_text(command) {
+            Ok(()) => self.status = format!("Copied: {command}"),
+            Err(err) => self.fail(err),
+        }
+    }
+
+    fn open_updater(&mut self) {
+        let Some(browser) = self.browsers.get(self.browser_index).cloned() else {
+            return;
+        };
+        let Some(guidance) = self.selected_guidance() else {
+            self.status = "Still reading the installed browsers.".into();
+            return;
+        };
+        let Some(page) = guidance.about_page() else {
+            self.status =
+                "Rover has no update page to open for this browser. Read the steps below.".into();
+            return;
+        };
+        let (program, args) = crate::browser::update::open_command(
+            crate::browser::update::Platform::current(),
+            &browser.executable,
+            page,
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match crate::browser::update::system::spawn_detached(&program, &args) {
+            Ok(()) => self.status = format!("Opened {page} in {}.", browser.name),
+            Err(err) => self.fail(format!("could not open {}: {err}", browser.name)),
         }
     }
 
@@ -2642,6 +2722,9 @@ impl App {
 
     /// Work that depends on what the last draw placed on screen.
     fn after_draw(&mut self) {
+        if matches!(self.mode, Mode::Browsers) {
+            self.updates.inspect_if_needed(&self.browsers);
+        }
         if self.can_render() && !self.scene_busy && self.connected {
             let missing = self
                 .tabs
@@ -2832,6 +2915,7 @@ enum Wake {
     Terminal(Option<std::io::Result<Event>>),
     Engine(Option<EngineEvent>),
     Raster(Option<RasterDone>),
+    Update(Option<crate::browser::update::board::UpdateMsg>),
     /// The terminal took the last frame.
     Idle,
     Tick,
@@ -2966,6 +3050,14 @@ fn copy_text(text: &str) -> Result<(), String> {
     }
     match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string())) {
         Ok(()) => Ok(()),
+        Err(_)
+            if crate::browser::update::system::copy_with_tool(
+                crate::browser::update::Platform::current(),
+                text,
+            ) =>
+        {
+            Ok(())
+        }
         Err(err) => {
             use base64::Engine;
             use std::io::Write;
@@ -3200,5 +3292,180 @@ mod tests {
         app.install_scene("t1".into(), Scene::parse(&changed).expect("scene"));
         assert!(app.raster_dirty);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    mod updates_screen {
+        use super::*;
+        use crate::browser::update::feed::FakeFeed;
+        use crate::browser::update::product::FeedKind;
+        use crate::browser::update::system::FakeSystem;
+        use crate::browser::update::version::Version;
+        use crate::browser::update::{Platform, board::UpdateBoard};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::Arc;
+
+        const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+        fn record(id: &str, name: &str, family: BrowserFamily, exe: &str) -> BrowserRecord {
+            BrowserRecord {
+                id: id.into(),
+                name: name.into(),
+                family,
+                executable: PathBuf::from(exe),
+                profile_dir: None,
+                extra_args: Vec::new(),
+                source: BrowserSource::Discovered,
+            }
+        }
+
+        fn app_with_browsers() -> (App, Arc<FakeFeed>, PathBuf) {
+            let root = std::env::temp_dir().join(format!("rover-upd-{}", uuid::Uuid::new_v4()));
+            let mut app = App::open(root.clone(), None, false).expect("app");
+            app.browsers = vec![
+                record(
+                    "google-chrome",
+                    "Google Chrome",
+                    BrowserFamily::Chromium,
+                    CHROME,
+                ),
+                record(
+                    "safari",
+                    "Safari",
+                    BrowserFamily::Safari,
+                    "/Applications/Safari.app/Contents/MacOS/Safari",
+                ),
+            ];
+            app.browser_index = 0;
+            let system = FakeSystem::default()
+                .file("/opt/homebrew/Caskroom/google-chrome/130.0/x", "")
+                .file(CHROME, "")
+                .file(
+                    "/Applications/Google Chrome.app/Contents/Info.plist",
+                    "<key>CFBundleShortVersionString</key><string>130.0.6723.92</string>",
+                );
+            let feed = Arc::new(FakeFeed::new(vec![(
+                FeedKind::Chrome,
+                Ok(Version::parse("131.0.6778.86").expect("version")),
+            )]));
+            app.updates = UpdateBoard::with(
+                Platform::MacOs,
+                Arc::new(system),
+                feed.clone() as Arc<dyn crate::browser::update::feed::Feed + Send + Sync>,
+            );
+            app.mode = Mode::Browsers;
+            (app, feed, root)
+        }
+
+        async fn settle(app: &mut App, messages: usize) {
+            for _ in 0..messages {
+                let message = app.updates.rx.recv().await.expect("worker result");
+                app.updates.apply(message, &app.browsers);
+            }
+        }
+
+        fn screen(app: &mut App) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(170, 50)).expect("terminal");
+            terminal.draw(|frame| ui::draw(frame, app)).expect("draw");
+            let buffer = terminal.backend().buffer();
+            let mut text = String::new();
+            for y in 0..buffer.area().height {
+                for x in 0..buffer.area().width {
+                    if let Some(cell) = buffer.cell((x, y)) {
+                        text.push_str(cell.symbol());
+                    }
+                }
+                text.push('\n');
+            }
+            text
+        }
+
+        #[tokio::test]
+        async fn screen_lists_versions_sources_and_unsupported_engines() {
+            let (mut app, feed, root) = app_with_browsers();
+            app.after_draw();
+            settle(&mut app, 1).await;
+            let text = screen(&mut app);
+            assert!(text.contains("130.0.6723.92"), "{text}");
+            assert!(text.contains("installed through Homebrew"), "{text}");
+            assert!(
+                text.contains("brew upgrade --cask --greedy google-chrome"),
+                "{text}"
+            );
+            assert!(text.contains("Why --greedy"), "{text}");
+            assert!(text.contains("Safari"), "unsupported engines stay listed");
+            assert!(text.contains("cannot check"), "{text}");
+            assert!(
+                feed.asked.lock().expect("lock").is_empty(),
+                "opening the screen contacts no one"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[tokio::test]
+        async fn checking_reports_an_update_and_names_the_servers() {
+            let (mut app, feed, root) = app_with_browsers();
+            app.apply(Action::BrowserCheckUpdates);
+            assert!(
+                app.status.contains("versionhistory.googleapis.com"),
+                "{}",
+                app.status
+            );
+            settle(&mut app, 2).await;
+            let text = screen(&mut app);
+            assert!(text.contains("update 131.0.6778.86 available"), "{text}");
+            assert_eq!(feed.asked.lock().expect("lock").len(), 1);
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[tokio::test]
+        async fn private_session_blocks_the_check() {
+            let (mut app, feed, root) = app_with_browsers();
+            app.settings.privacy.private_session = true;
+            app.apply(Action::BrowserCheckUpdates);
+            assert!(app.status.contains("private session"), "{}", app.status);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(feed.asked.lock().expect("lock").is_empty());
+            assert!(app.updates.rx.try_recv().is_err());
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[tokio::test]
+        async fn update_keys_map_to_actions_only_on_this_screen() {
+            let (mut app, _feed, root) = app_with_browsers();
+            let press = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(matches!(
+                input::key_action(&app, press('c')),
+                Some(Action::BrowserCheckUpdates)
+            ));
+            assert!(matches!(
+                input::key_action(&app, press('y')),
+                Some(Action::BrowserCopyUpdate)
+            ));
+            assert!(matches!(
+                input::key_action(&app, press('u')),
+                Some(Action::BrowserOpenUpdater)
+            ));
+            app.mode = Mode::Browse;
+            assert!(!matches!(
+                input::key_action(&app, press('c')),
+                Some(Action::BrowserCheckUpdates)
+            ));
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[tokio::test]
+        async fn copy_and_open_explain_themselves_when_there_is_nothing_to_do() {
+            let (mut app, _feed, root) = app_with_browsers();
+            app.apply(Action::BrowserCopyUpdate);
+            assert!(app.status.contains("Still reading"), "{}", app.status);
+            app.after_draw();
+            settle(&mut app, 1).await;
+            app.browser_index = 1;
+            app.apply(Action::BrowserCopyUpdate);
+            assert!(app.status.contains("No command"), "{}", app.status);
+            app.apply(Action::BrowserOpenUpdater);
+            assert!(app.status.contains("no update page"), "{}", app.status);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }

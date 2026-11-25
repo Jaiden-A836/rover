@@ -116,6 +116,11 @@ Press `o` for the browser list.
 - Enter connects to the selected browser.
 - `a` adds an executable path.
 - `p` sets a profile directory.
+- `c` checks for browser updates.
+- `y` copies the selected browser's update command.
+- `u` opens the selected browser's own update page.
+
+Each row shows the version, how the browser was installed, and whether a newer version exists. Rover only shows or copies an update command. It never downloads, installs, or replaces a browser, so you can keep updating browsers the way you already do. `c` is the only thing in Rover that contacts a browser vendor, and it does nothing in a private session. See [docs/updates.md](docs/updates.md).
 
 Rover creates `profiles/<browser-id>` and launches the browser with that directory. It will not attach to an everyday Chrome, Brave, Edge, or Firefox profile, and it will not attach to a browser you already have open. The debug port is bound to `127.0.0.1`. Certificate checks, the sandbox, and site isolation are left on. Arguments that disable those protections are dropped.
 
@@ -158,7 +163,7 @@ Websites are drawn in the browsing area under Rover's tabs and address bar. Move
 | `?`, `f1` | Help |
 | `q` | Quit |
 
-In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits a title, `u` edits a URL, `n` adds a folder, and `ctrl+f` filters. In settings, left and right change toggles and enter edits text. In browsers, `a` adds a path and `p` sets a profile directory.
+In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits a title, `u` edits a URL, `n` adds a folder, and `ctrl+f` filters. In settings, left and right change toggles and enter edits text. In browsers, `a` adds a path, `p` sets a profile directory, `c` checks for updates, `y` copies the update command, and `u` opens the browser's update page.
 
 `ctrl+u` clears a prompt. Rover does not copy password fields.
 

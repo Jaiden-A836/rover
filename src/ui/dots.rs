@@ -68,8 +68,26 @@ pub struct Grid {
 impl Grid {
     /// Reduce `image` to a grid of `width` x `height` cells.
     pub fn build(image: &DynamicImage, width: u16, height: u16) -> Self {
+        let cell = super::graphics::HALFBLOCK_CELL;
+        let exact = image.width() == u32::from(width) * u32::from(cell.0)
+            && image.height() == u32::from(height) * u32::from(cell.1);
+        let (pixels, fine) = if exact {
+            let (coarse, fine) = reduce_exact(image, width, height);
+            std::thread::scope(|scope| {
+                let coarse = scope.spawn(|| sharpen(&coarse));
+                let fine = sharpen(&fine);
+                (coarse.join().unwrap_or_default(), fine)
+            })
+        } else {
+            Self::reduce_general(image, width, height)
+        };
+        Self::from_samples(&pixels, &fine, width, height)
+    }
+
+    /// The two sample grids of any image, by resizing it in linear light.
+    fn reduce_general(image: &DynamicImage, width: u16, height: u16) -> (RgbImage, RgbImage) {
         let linear = to_linear(image);
-        let (pixels, fine) = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let coarse = scope.spawn(|| {
                 image::imageops::unsharpen(
                     &shrink(
@@ -91,21 +109,39 @@ impl Grid {
                 3,
             );
             (coarse.join().unwrap_or_default(), fine)
-        });
+        })
+    }
+
+    fn from_samples(pixels: &RgbImage, fine: &RgbImage, width: u16, height: u16) -> Self {
         let (w, h) = (usize::from(width), usize::from(height));
         let indexed = INDEXED.load(std::sync::atomic::Ordering::Relaxed);
+        // Cells do not depend on each other until dithering, so shape and
+        // colour are chosen across all cores, a band of rows per thread.
+        let mut shaped = vec![Glyph { symbol: ' ', fg: [0; 3], bg: [0; 3] }; w * h];
+        let threads = std::thread::available_parallelism().map_or(4, usize::from).min(16);
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (index, chunk) in shaped.chunks_mut(rows_per * w).enumerate() {
+                scope.spawn(move || {
+                    for (i, out) in chunk.iter_mut().enumerate() {
+                        let (col, row) = (i % w, index * rows_per + i / w);
+                        *out = glyph(
+                            pixels,
+                            fine,
+                            col as u32 * SAMPLES.0,
+                            row as u32 * SAMPLES.1,
+                        );
+                    }
+                });
+            }
+        });
         let mut cells = Vec::with_capacity(w * h);
         // Colour error handed on to the cells right and below (Floyd-Steinberg),
         // so a smooth ramp dithers between palette colours instead of banding.
         let mut carry = vec![[0f32; 3]; w * (h + 1) + 2];
         for row in 0..h {
             for col in 0..w {
-                let mut g = glyph(
-                    &pixels,
-                    &fine,
-                    col as u32 * SAMPLES.0,
-                    row as u32 * SAMPLES.1,
-                );
+                let mut g = shaped[row * w + col];
                 if indexed {
                     let braille = ('\u{2800}'..='\u{28ff}').contains(&g.symbol);
                     let i = row * w + col;
@@ -221,6 +257,134 @@ impl Grid {
 
 /// The image in linear light, so averaging an edge between dark and light keeps
 /// its true brightness instead of turning muddy.
+/// Both sample grids of a band that is exactly one cell (8x16 px) per cell:
+/// the fine grid is a 2x2 average of the pixels and the coarse one a 2x2
+/// average of that, all in linear light and across all cores.
+fn reduce_exact(image: &DynamicImage, cols: u16, rows: u16) -> (RgbImage, RgbImage) {
+    static DECODE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    static ENCODE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let decode = DECODE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    let encode = ENCODE.get_or_init(|| {
+        (0..=4095u32)
+            .map(|i| {
+                let v = i as f32 / 4095.0;
+                let c = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+            })
+            .collect()
+    });
+    let rgba;
+    let raw: &[u8] = match image.as_rgba8() {
+        Some(img) => img.as_raw(),
+        None => {
+            rgba = image.to_rgba8();
+            rgba.as_raw()
+        }
+    };
+    let stride = image.width() as usize * 4;
+    let (fw, fh) = (usize::from(cols) * 4, usize::from(rows) * 8);
+    let mut fine_lin = vec![[0f32; 3]; fw * fh];
+    let threads = std::thread::available_parallelism().map_or(4, usize::from).min(16);
+    let band = fh.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in fine_lin.chunks_mut(band * fw).enumerate() {
+            scope.spawn(move || {
+                for (i, out) in chunk.iter_mut().enumerate() {
+                    let (fx, fy) = (i % fw, chunk_index * band + i / fw);
+                    let top = fy * 2 * stride + fx * 2 * 4;
+                    let mut sum = [0f32; 3];
+                    for at in [top, top + 4, top + stride, top + stride + 4] {
+                        for c in 0..3 {
+                            sum[c] += decode[usize::from(raw[at + c])];
+                        }
+                    }
+                    *out = sum.map(|v| v * 0.25);
+                }
+            });
+        }
+    });
+    let pack = |lin: &[[f32; 3]], w: usize, h: usize| {
+        let mut out = RgbImage::new(w as u32, h as u32);
+        for (px, v) in out.pixels_mut().zip(lin) {
+            px.0 = v.map(|c| encode[(c.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize]);
+        }
+        out
+    };
+    let (cw, ch) = (fw / 2, fh / 2);
+    let mut coarse_lin = vec![[0f32; 3]; cw * ch];
+    for (i, out) in coarse_lin.iter_mut().enumerate() {
+        let (cx, cy) = (i % cw, i / cw);
+        let at = cy * 2 * fw + cx * 2;
+        for c in 0..3 {
+            out[c] = (fine_lin[at][c] + fine_lin[at + 1][c] + fine_lin[at + fw][c] + fine_lin[at + fw + 1][c]) * 0.25;
+        }
+    }
+    (pack(&coarse_lin, cw, ch), pack(&fine_lin, fw, fh))
+}
+
+/// Unsharp mask (radius 1, amount 1, ignoring differences under 3 levels),
+/// done with a 5-tap blur on all cores. The result matches
+/// `image::imageops::unsharpen(img, 1.0, 3)` closely and is several times
+/// faster on large bands.
+fn sharpen(img: &RgbImage) -> RgbImage {
+    const TAPS: [i32; 5] = [14, 62, 104, 62, 14];
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 5 || h < 5 {
+        return img.clone();
+    }
+    let src = img.as_raw();
+    let threads = std::thread::available_parallelism().map_or(4, usize::from).min(16);
+    let rows_per = h.div_ceil(threads).max(1);
+    let mut across = vec![0u8; src.len()];
+    std::thread::scope(|scope| {
+        for (index, chunk) in across.chunks_mut(rows_per * w * 3).enumerate() {
+            scope.spawn(move || {
+                for (r, line) in chunk.chunks_mut(w * 3).enumerate() {
+                    let row = &src[(index * rows_per + r) * w * 3..][..w * 3];
+                    for x in 0..w {
+                        for c in 0..3 {
+                            let mut sum = 0;
+                            for (k, t) in TAPS.iter().enumerate() {
+                                let at = (x + k).saturating_sub(2).min(w - 1);
+                                sum += t * i32::from(row[at * 3 + c]);
+                            }
+                            line[x * 3 + c] = ((sum + 128) >> 8) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let across = &across;
+    let mut out = vec![0u8; src.len()];
+    std::thread::scope(|scope| {
+        for (index, chunk) in out.chunks_mut(rows_per * w * 3).enumerate() {
+            scope.spawn(move || {
+                for (r, line) in chunk.chunks_mut(w * 3).enumerate() {
+                    let y = index * rows_per + r;
+                    for x in 0..w * 3 {
+                        let mut sum = 0;
+                        for (k, t) in TAPS.iter().enumerate() {
+                            let at = (y + k).saturating_sub(2).min(h - 1);
+                            sum += t * i32::from(across[at * w * 3 + x]);
+                        }
+                        let blur = (sum + 128) >> 8;
+                        let orig = i32::from(src[y * w * 3 + x]);
+                        let diff = orig - blur;
+                        line[x] = if diff.abs() > 3 { (orig + diff).clamp(0, 255) as u8 } else { orig as u8 };
+                    }
+                }
+            });
+        }
+    });
+    RgbImage::from_raw(w as u32, h as u32, out).unwrap_or_else(|| img.clone())
+}
+
 fn to_linear(image: &DynamicImage) -> image::Rgb32FImage {
     static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
@@ -573,6 +737,23 @@ fn glyph(pixels: &RgbImage, fine: &RgbImage, x: u32, y: u32) -> Glyph {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn an_exact_band_keeps_flat_colour_and_edges() {
+        // 2 cells wide, 1 tall at 8x16 px: left half dark, right half light.
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([240, 240, 240, 255]));
+        for y in 0..16 {
+            for x in 0..8 {
+                img.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+            }
+        }
+        let grid = Grid::band(&DynamicImage::ImageRgba8(img), 2, [255, 255, 255]);
+        assert_eq!((grid.width(), grid.rows()), (2, 1));
+        let dark = grid.cells[0];
+        let light = grid.cells[1];
+        assert!(dark.fg[0] < 40 && dark.bg[0] < 40, "{dark:?}");
+        assert!(light.fg[0] > 220 && light.bg[0] > 220, "{light:?}");
+    }
+
     #[test]
     fn a_band_is_padded_to_whole_cell_rows() {
         let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(

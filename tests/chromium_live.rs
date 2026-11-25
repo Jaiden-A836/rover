@@ -1073,6 +1073,29 @@ async fn image_read_timing() {
         "{} images: one by one {serial:?} ({one_by_one} ok), batched {parallel:?} ({ok} ok)",
         jobs.len()
     );
+    // Fetch by address, as fonts and style sheets are.
+    let by_url: Vec<(String, String)> = jobs
+        .iter()
+        .map(|(_, src)| (String::new(), src.clone()))
+        .collect();
+    let start = Instant::now();
+    let mut serial_ok = 0;
+    for (id, src) in &by_url {
+        if launched
+            .adapter
+            .read_image(&tab.target_id, id, src)
+            .await
+            .is_ok()
+        {
+            serial_ok += 1;
+        }
+    }
+    let serial = start.elapsed();
+    let start = Instant::now();
+    let batch = launched.adapter.read_images(&tab.target_id, by_url).await;
+    let parallel = start.elapsed();
+    let ok = batch.iter().filter(|(_, r)| r.is_ok()).count();
+    eprintln!("by address: one by one {serial:?} ({serial_ok} ok), batched {parallel:?} ({ok} ok)");
     let _ = launched.adapter.disconnect().await;
 }
 
@@ -1115,4 +1138,96 @@ async fn open_timing() {
     let scene = start.elapsed();
     eprintln!("navigate {navigate:?}, state {state:?}, content {content:?}, scene {scene:?}");
     let _ = launched.adapter.disconnect().await;
+}
+
+/// Leaving a page while pictures are queued must answer every picture and
+/// keep the engine responsive.
+#[tokio::test]
+#[ignore = "needs network access"]
+async fn leaving_a_page_answers_queued_pictures() {
+    use rover::browser::runtime::{EngineCommand, EngineEvent, EngineHandle};
+    use rover::browser::types::LaunchRequest;
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    let Some(browser) = first_chromium() else {
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("rover-leave-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut engine = EngineHandle::spawn();
+    engine.send(EngineCommand::Launch { browser, request });
+    engine.send(EngineCommand::NewTab {
+        url: Some("https://en.wikipedia.org/wiki/Cheese".into()),
+    });
+    let mut tab = String::new();
+    let mut sources = Vec::new();
+    let limit = tokio::time::Instant::now() + Duration::from_secs(40);
+    while sources.is_empty() && tokio::time::Instant::now() < limit {
+        let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(20), engine.recv()).await
+        else {
+            break;
+        };
+        match event {
+            EngineEvent::TabOpened { tab: id, .. } => {
+                tab = id;
+                engine.send(EngineCommand::Scene {
+                    tab: tab.clone(),
+                    width: 900,
+                    height: 700,
+                });
+            }
+            EngineEvent::Scene { scene, .. } => {
+                sources = scene.image_sources();
+            }
+            EngineEvent::Page { .. } => engine.send(EngineCommand::Scene {
+                tab: tab.clone(),
+                width: 900,
+                height: 700,
+            }),
+            _ => {}
+        }
+    }
+    assert!(!sources.is_empty(), "the page had no pictures");
+    let wanted: HashSet<String> = sources.iter().map(|(_, src)| src.clone()).collect();
+    for chunk in sources.chunks(3) {
+        engine.send(EngineCommand::FetchImages {
+            tab: tab.clone(),
+            images: chunk.to_vec(),
+        });
+    }
+    engine.send(EngineCommand::Navigate {
+        tab: tab.clone(),
+        url: "data:text/html,<title>gone</title>left".into(),
+    });
+    let mut answered = HashSet::new();
+    let mut left = false;
+    let limit = tokio::time::Instant::now() + Duration::from_secs(20);
+    while (answered.len() < wanted.len() || !left) && tokio::time::Instant::now() < limit {
+        let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(10), engine.recv()).await
+        else {
+            break;
+        };
+        match event {
+            EngineEvent::ImageReady { src, .. } => {
+                answered.insert(src);
+            }
+            EngineEvent::Page { state, .. } if state.url.starts_with("data:") => left = true,
+            _ => {}
+        }
+    }
+    eprintln!(
+        "pictures answered {}/{}, reached new page: {left}",
+        answered.len(),
+        wanted.len()
+    );
+    assert!(left, "the engine never reached the new page");
+    assert_eq!(answered.len(), wanted.len(), "some pictures got no answer");
 }

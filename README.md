@@ -201,7 +201,7 @@ In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits
 
 ### Typing in a page
 
-Click a text field, text area or editable area, or select it with `j`/`k` and press `enter`. The status line says "Keys go to the page". Keys then go to the page as real key presses: letters, `backspace`, `delete`, arrows, `home`/`end`, `tab`/`shift+tab` to move between fields, `enter` to submit, and `ctrl+a`/`ctrl+z` style shortcuts. Pasting in the terminal inserts the text. `esc` stops typing and removes the focus. `ctrl+l`, `ctrl+t`, `ctrl+w`, `ctrl+tab` and `f5` still work as browser shortcuts. Drop-down lists still open a one-line prompt. Password text goes straight to the browser and is never stored or logged. Checked live on Chromium family only; Firefox uses the same code through WebDriver BiDi but was not run, and Windows and Linux are untested.
+Click a text field, text area or editable area, or select it with `j`/`k` and press `enter`. The status line says "Keys go to the page". Keys then go to the page as real key presses: letters, `backspace`, `delete`, arrows, `home`/`end`, `tab`/`shift+tab` to move between fields, `enter` to submit, and `ctrl+a`/`ctrl+z` style shortcuts. Pasting in the terminal inserts the text. `esc` stops typing and removes the focus. `ctrl+l`, `ctrl+t`, `ctrl+w`, `ctrl+tab` and `f5` still work as browser shortcuts. Drop-down lists still open a one-line prompt. Password text goes straight to the browser and is never stored or logged. Checked live on Chrome, Brave, Edge, Vivaldi, Firefox and Safari on macOS; Windows and Linux are untested.
 
 ## Mouse
 
@@ -260,6 +260,17 @@ cargo build --release
 ```
 
 `cargo test` launches a Chromium-family browser when one is installed. The test is skipped, and reported as a pass, when none is installed.
+
+### Debug tools
+
+Builds with debug assertions (`cargo build`, not `--release`) add tools that do not exist in release builds:
+
+| Key | Action |
+| --- | --- |
+| `f12` | Show or hide a line of stats on the bookmarks row: frames per second, draw time, wake-ups per second (`k` keys, `e` browser events, `r` pictures, `t` ticks), memory, window size, graphics path and mode |
+| `f10` or `ctrl+\` | Force quit at once, even if the main loop is stuck. It restores the terminal, kills every browser Rover started, and exits |
+
+Set `ROVER_DEBUG=1` to start with the stats shown. Set `ROVER_DEBUG_LOG=<file>` to append one stats line a second, and a notice when the main loop stops responding for 3 seconds. That file is how an automated run reads the numbers. `tools/term.py key f12` and `tools/term.py key f10` send these keys.
 
 ## Limitations
 

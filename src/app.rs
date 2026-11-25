@@ -242,6 +242,9 @@ pub struct App {
     pub typing: bool,
     /// When typed input should next be redrawn from the page.
     typing_due: Option<Instant>,
+    /// Stats box and counters, present only in debug builds.
+    #[cfg(debug_assertions)]
+    pub debug: crate::debug::Debug,
     /// The focused page element takes text, so characters are inserted.
     page_editable: bool,
     /// The focused page element is a drop-down list.
@@ -376,6 +379,8 @@ impl App {
             scene_churn: 0,
             typing: false,
             typing_due: None,
+            #[cfg(debug_assertions)]
+            debug: crate::debug::Debug::new(),
             page_editable: true,
             page_select: false,
             zoom: DEFAULT_ZOOM,
@@ -563,9 +568,19 @@ impl App {
         let _guard = TerminalGuard;
         self.graphics = crate::ui::graphics::Graphics::detect(self.caps.color);
         let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<io::Result<Event>>();
+        #[cfg(debug_assertions)]
+        crate::debug::start();
         std::thread::spawn(move || {
             loop {
                 let read = crossterm::event::read();
+                // Checked on this thread so it works even when the main loop is stuck.
+                #[cfg(debug_assertions)]
+                if let Ok(Event::Key(key)) = &read
+                    && key.kind != KeyEventKind::Release
+                    && crate::debug::is_force_quit(key)
+                {
+                    crate::debug::force_quit();
+                }
                 let failed = read.is_err();
                 if event_tx.send(read).is_err() || failed {
                     break;
@@ -574,9 +589,20 @@ impl App {
         });
         let mut needs_draw = true;
         while !self.quit {
+            #[cfg(debug_assertions)]
+            crate::debug::beat();
             if needs_draw && !out_state.busy() {
+                #[cfg(debug_assertions)]
+                let drawing = Instant::now();
                 terminal.draw(|frame| ui::draw(frame, &mut self))?;
+                #[cfg(debug_assertions)]
+                self.debug.frame(drawing.elapsed(), Instant::now());
                 needs_draw = false;
+            }
+            #[cfg(debug_assertions)]
+            {
+                let summary = format!("mode {} tabs {}", self.mode_name(), self.tabs.tabs.len());
+                self.debug.roll(Instant::now(), &summary);
             }
             self.after_draw();
             self.set_window_title();
@@ -602,6 +628,14 @@ impl App {
                 }
             };
             needs_draw |= !matches!(wake, Wake::Idle);
+            #[cfg(debug_assertions)]
+            self.debug.wake(match &wake {
+                Wake::Terminal(_) => crate::debug::Source::Terminal,
+                Wake::Engine(_) => crate::debug::Source::Engine,
+                Wake::Raster(_) => crate::debug::Source::Raster,
+                Wake::Tick => crate::debug::Source::Tick,
+                _ => crate::debug::Source::Other,
+            });
             match wake {
                 Wake::Terminal(Some(Ok(event))) => {
                     self.on_terminal(event);
@@ -651,7 +685,21 @@ impl App {
         Ok(())
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn mode_name(&self) -> String {
+        let text = format!("{:?}", self.mode);
+        text.split(['(', ' ', '{']).next().unwrap_or("").to_string()
+    }
+
     fn on_terminal(&mut self, event: Event) {
+        #[cfg(debug_assertions)]
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Release
+            && key.code == crossterm::event::KeyCode::F(12)
+        {
+            self.debug.shown = !self.debug.shown;
+            return;
+        }
         match event {
             Event::Paste(text) => self.paste_text(&text),
             Event::Key(key) if key.kind != KeyEventKind::Release => {

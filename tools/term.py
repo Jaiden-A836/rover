@@ -3,7 +3,7 @@
 
   term.py start [--cols N --rows N] [--visible] -- CMD...   open a window running CMD
   term.py send TEXT                                        type into it (\\r \\e \\t \\xNN escapes)
-  term.py key NAME...                                      enter esc tab up down left right pgup pgdn
+  term.py key NAME...                                      enter esc tab up down left right pgup pgdn home end delete f1-f12 ctrl-backslash
   term.py shot OUT.png                                     screenshot of that window only
   term.py wait SECONDS
   term.py stop                                             quit CMD and close the window
@@ -19,7 +19,11 @@ STATE = os.environ.get("ROVER_TERM_STATE", "/tmp/rover-term.json")
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = {"enter": "\r", "esc": "\x1b", "tab": "\t", "up": "\x1b[A", "down": "\x1b[B",
         "right": "\x1b[C", "left": "\x1b[D", "pgup": "\x1b[5~", "pgdn": "\x1b[6~",
-        "backspace": "\x7f", "space": " "}
+        "backspace": "\x7f", "space": " ", "home": "\x1b[H", "end": "\x1b[F",
+        "delete": "\x1b[3~", "ctrl-backslash": "\x1c",
+        # F1-F4 use the SS3 form, F5 and up the CSI tilde form, as terminals send them.
+        **{f"f{n}": f"\x1bO{c}" for n, c in zip(range(1, 5), "PQRS")},
+        **{f"f{n}": f"\x1b[{code}~" for n, code in zip(range(5, 13), (15, 17, 18, 19, 20, 21, 23, 24))}}
 
 def osa(script):
     r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)

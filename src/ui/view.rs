@@ -20,9 +20,40 @@ use std::sync::Arc;
 pub fn draw(frame: &mut Frame, app: &mut App) {
     super::dots::set_indexed(app.caps.color && !app.caps.truecolor);
     draw_frame(frame, app);
+    #[cfg(debug_assertions)]
+    draw_debug(frame, app);
     if app.caps.color && !app.caps.truecolor {
         reduce_to_256(frame.buffer_mut());
     }
+}
+
+/// One line of debug stats on the bookmarks row, right-aligned. Debug builds
+/// only. It sits above the page, so a picture drawn over the page never
+/// covers it.
+#[cfg(debug_assertions)]
+fn draw_debug(frame: &mut Frame, app: &App) {
+    if !app.debug.shown {
+        return;
+    }
+    let area = frame.area();
+    if area.height < 4 {
+        return;
+    }
+    let text = format!(
+        " {} {}x{} {} {} ",
+        app.debug.line_short(),
+        area.width,
+        area.height,
+        app.graphics.label(),
+        app.mode_name()
+    );
+    let width = (text.chars().count() as u16).min(area.width);
+    let rect = Rect::new(area.right() - width, area.y + 2, width, 1);
+    let style = Style::default()
+        .bg(ratatui::style::Color::Black)
+        .fg(ratatui::style::Color::Yellow);
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    frame.render_widget(Paragraph::new(text).style(style), rect);
 }
 
 /// Map a 24-bit colour to the nearest xterm 256-colour index.

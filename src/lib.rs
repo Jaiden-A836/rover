@@ -9,6 +9,8 @@ pub mod bookmarks;
 pub mod browser;
 pub mod cache;
 pub mod content;
+#[cfg(debug_assertions)]
+pub mod debug;
 pub mod downloads;
 pub mod error;
 pub mod history;

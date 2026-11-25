@@ -51,6 +51,8 @@ impl ManagedProcess {
         let pid = child
             .id()
             .ok_or_else(|| RoverError::Launch("the browser process exited immediately".into()))?;
+        #[cfg(debug_assertions)]
+        crate::debug::track(pid);
         Ok(Self { child, pid })
     }
 
@@ -71,6 +73,8 @@ impl ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        crate::debug::untrack(self.pid);
         terminate_tree(self.pid);
         let _ = self.child.start_kill();
     }

@@ -286,7 +286,8 @@ impl Graphics {
     /// turns it off.
     pub fn reuses_bands(&self) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let off = *OFF.get_or_init(|| std::env::var_os("ROVER_KITTY_REUSE").is_some_and(|v| v == "0"));
+        let off =
+            *OFF.get_or_init(|| std::env::var_os("ROVER_KITTY_REUSE").is_some_and(|v| v == "0"));
         !off && self
             .picker
             .as_ref()
@@ -454,7 +455,10 @@ mod tests {
 
     #[test]
     fn multiplexers_get_no_protocol_hint() {
-        assert_eq!(protocol_for("iTerm.app", "screen", false, false, true), None);
+        assert_eq!(
+            protocol_for("iTerm.app", "screen", false, false, true),
+            None
+        );
     }
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -548,7 +552,10 @@ mod tests {
         let first = view(&mut graphics, 0);
         let second = view(&mut graphics, 5);
         assert!(first.contains("\x1b_G"), "the first view sends the image");
-        assert!(!second.contains("\x1b_G"), "scrolling must not send it again");
+        assert!(
+            !second.contains("\x1b_G"),
+            "scrolling must not send it again"
+        );
         assert!(second.contains('\u{10EEEE}'));
         assert_ne!(first.replace("\x1b_G", ""), second);
         // Rows past the band cannot be shown this way.

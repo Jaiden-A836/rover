@@ -1637,7 +1637,9 @@ mod tests {
         use ratatui::layout::Rect;
         use ratatui::style::Color;
         let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
-        buf[(0, 0)].set_symbol("\u{10EEEE}").set_fg(Color::Rgb(95, 15, 230));
+        buf[(0, 0)]
+            .set_symbol("\u{10EEEE}")
+            .set_fg(Color::Rgb(95, 15, 230));
         buf[(1, 0)].set_symbol("a").set_fg(Color::Rgb(95, 15, 230));
         super::reduce_to_256(&mut buf);
         assert_eq!(buf[(0, 0)].fg, Color::Rgb(95, 15, 230));

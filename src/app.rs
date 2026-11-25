@@ -597,9 +597,7 @@ impl App {
                 Wake::Engine(None) => {}
                 Wake::Raster(Some(done)) => self.install_raster(done),
                 Wake::Raster(None) => {}
-                Wake::Idle => {
-                    while idle_rx.try_recv().is_ok() {}
-                }
+                Wake::Idle => while idle_rx.try_recv().is_ok() {},
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
                     if loading {
@@ -2713,7 +2711,10 @@ impl App {
             }
             None => ((tab.view_y - geom.vh).max(0.0), geom.vh * 3.0),
         };
-        let cells = self.graphics.is_halfblocks().then(|| (geom.area.width, [scene.bg[0], scene.bg[1], scene.bg[2]]));
+        let cells = self
+            .graphics
+            .is_halfblocks()
+            .then(|| (geom.area.width, [scene.bg[0], scene.bg[1], scene.bg[2]]));
         let mut images = std::collections::HashMap::new();
         for item in &scene.items {
             if let crate::render::scene::Item::Image { rect, src, .. } = item {
@@ -2753,11 +2754,9 @@ impl App {
                 None => paint::paint_band(&request),
             };
             let grid = match (&result, cells) {
-                (Ok(band), Some((cols, bg))) => Some(Arc::new(ui::dots::Grid::band(
-                    &band.image,
-                    cols,
-                    bg,
-                ))),
+                (Ok(band), Some((cols, bg))) => {
+                    Some(Arc::new(ui::dots::Grid::band(&band.image, cols, bg)))
+                }
                 _ => None,
             };
             let _ = tx.send(RasterDone {

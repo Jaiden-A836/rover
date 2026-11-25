@@ -11,7 +11,12 @@ fn page(cols: u32, rows: u32) -> DynamicImage {
         for x in 0..w {
             // Photo-like block in the middle, text-like stripes elsewhere.
             let px = if (w / 3..w / 2).contains(&x) && (h / 4..h / 2).contains(&y) {
-                Rgba([(x * 7 % 255) as u8, (y * 3 % 255) as u8, ((x + y) % 255) as u8, 255])
+                Rgba([
+                    (x * 7 % 255) as u8,
+                    (y * 3 % 255) as u8,
+                    ((x + y) % 255) as u8,
+                    255,
+                ])
             } else if y % 20 < 3 && x % 50 < 40 {
                 Rgba([20, 20, 20, 255])
             } else {

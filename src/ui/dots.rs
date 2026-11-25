@@ -117,20 +117,24 @@ impl Grid {
         let indexed = INDEXED.load(std::sync::atomic::Ordering::Relaxed);
         // Cells do not depend on each other until dithering, so shape and
         // colour are chosen across all cores, a band of rows per thread.
-        let mut shaped = vec![Glyph { symbol: ' ', fg: [0; 3], bg: [0; 3] }; w * h];
-        let threads = std::thread::available_parallelism().map_or(4, usize::from).min(16);
+        let mut shaped = vec![
+            Glyph {
+                symbol: ' ',
+                fg: [0; 3],
+                bg: [0; 3]
+            };
+            w * h
+        ];
+        let threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(16);
         let rows_per = h.div_ceil(threads).max(1);
         std::thread::scope(|scope| {
             for (index, chunk) in shaped.chunks_mut(rows_per * w).enumerate() {
                 scope.spawn(move || {
                     for (i, out) in chunk.iter_mut().enumerate() {
                         let (col, row) = (i % w, index * rows_per + i / w);
-                        *out = glyph(
-                            pixels,
-                            fine,
-                            col as u32 * SAMPLES.0,
-                            row as u32 * SAMPLES.1,
-                        );
+                        *out = glyph(pixels, fine, col as u32 * SAMPLES.0, row as u32 * SAMPLES.1);
                     }
                 });
             }
@@ -160,10 +164,9 @@ impl Grid {
                         // dithering it only draws a dotted pattern on page
                         // backgrounds and borders.
                         let plain = snap([0, 1, 2].map(|c| i32::from(colour[c])));
-                        if [0, 1, 2]
-                            .iter()
-                            .all(|&c| (i32::from(colour[c]) - i32::from(plain[c])).abs() <= FLAT_TOLERANCE)
-                        {
+                        if [0, 1, 2].iter().all(|&c| {
+                            (i32::from(colour[c]) - i32::from(plain[c])).abs() <= FLAT_TOLERANCE
+                        }) {
                             *colour = plain;
                             continue;
                         }
@@ -212,8 +215,11 @@ impl Grid {
         if image.height() == rows * cell_h {
             return Self::build(image, cols, rows as u16);
         }
-        let mut padded =
-            image::RgbaImage::from_pixel(image.width(), rows * cell_h, image::Rgba([bg[0], bg[1], bg[2], 255]));
+        let mut padded = image::RgbaImage::from_pixel(
+            image.width(),
+            rows * cell_h,
+            image::Rgba([bg[0], bg[1], bg[2], 255]),
+        );
         image::imageops::overlay(&mut padded, &image.to_rgba8(), 0, 0);
         Self::build(&DynamicImage::ImageRgba8(padded), cols, rows as u16)
     }
@@ -266,14 +272,22 @@ fn reduce_exact(image: &DynamicImage, cols: u16, rows: u16) -> (RgbImage, RgbIma
     let decode = DECODE.get_or_init(|| {
         std::array::from_fn(|i| {
             let c = i as f32 / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
         })
     });
     let encode = ENCODE.get_or_init(|| {
         (0..=4095u32)
             .map(|i| {
                 let v = i as f32 / 4095.0;
-                let c = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                let c = if v <= 0.003_130_8 {
+                    v * 12.92
+                } else {
+                    1.055 * v.powf(1.0 / 2.4) - 0.055
+                };
                 (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8
             })
             .collect()
@@ -289,7 +303,9 @@ fn reduce_exact(image: &DynamicImage, cols: u16, rows: u16) -> (RgbImage, RgbIma
     let stride = image.width() as usize * 4;
     let (fw, fh) = (usize::from(cols) * 4, usize::from(rows) * 8);
     let mut fine_lin = vec![[0f32; 3]; fw * fh];
-    let threads = std::thread::available_parallelism().map_or(4, usize::from).min(16);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(16);
     let band = fh.div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for (chunk_index, chunk) in fine_lin.chunks_mut(band * fw).enumerate() {
@@ -321,7 +337,11 @@ fn reduce_exact(image: &DynamicImage, cols: u16, rows: u16) -> (RgbImage, RgbIma
         let (cx, cy) = (i % cw, i / cw);
         let at = cy * 2 * fw + cx * 2;
         for c in 0..3 {
-            out[c] = (fine_lin[at][c] + fine_lin[at + 1][c] + fine_lin[at + fw][c] + fine_lin[at + fw + 1][c]) * 0.25;
+            out[c] = (fine_lin[at][c]
+                + fine_lin[at + 1][c]
+                + fine_lin[at + fw][c]
+                + fine_lin[at + fw + 1][c])
+                * 0.25;
         }
     }
     (pack(&coarse_lin, cw, ch), pack(&fine_lin, fw, fh))
@@ -338,7 +358,9 @@ fn sharpen(img: &RgbImage) -> RgbImage {
         return img.clone();
     }
     let src = img.as_raw();
-    let threads = std::thread::available_parallelism().map_or(4, usize::from).min(16);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(16);
     let rows_per = h.div_ceil(threads).max(1);
     let mut across = vec![0u8; src.len()];
     std::thread::scope(|scope| {
@@ -376,7 +398,11 @@ fn sharpen(img: &RgbImage) -> RgbImage {
                         let blur = (sum + 128) >> 8;
                         let orig = i32::from(src[y * w * 3 + x]);
                         let diff = orig - blur;
-                        line[x] = if diff.abs() > 3 { (orig + diff).clamp(0, 255) as u8 } else { orig as u8 };
+                        line[x] = if diff.abs() > 3 {
+                            (orig + diff).clamp(0, 255) as u8
+                        } else {
+                            orig as u8
+                        };
                     }
                 }
             });

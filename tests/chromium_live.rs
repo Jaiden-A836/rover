@@ -1318,6 +1318,9 @@ async fn pictures_are_served_from_the_disk_cache() {
         sources.len()
     );
     assert!(files > 0, "nothing was saved");
-    assert_eq!(cold_ok, warm_ok, "disk copies must decode like the originals");
+    assert_eq!(
+        cold_ok, warm_ok,
+        "disk copies must decode like the originals"
+    );
     let _ = std::fs::remove_dir_all(&profile);
 }

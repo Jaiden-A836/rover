@@ -124,9 +124,14 @@ impl TerminalCaps {
         // other attributes, even when COLORTERM is inherited from elsewhere.
         // The variable can be inherited by a different terminal started from
         // Terminal, so another terminal's own marker wins.
-        let other = ["KITTY_WINDOW_ID", "WEZTERM_PANE", "ITERM_SESSION_ID", "GHOSTTY_RESOURCES_DIR"]
-            .iter()
-            .any(|name| env::var_os(name).is_some());
+        let other = [
+            "KITTY_WINDOW_ID",
+            "WEZTERM_PANE",
+            "ITERM_SESSION_ID",
+            "GHOSTTY_RESOURCES_DIR",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some());
         let apple = !other && env::var("TERM_PROGRAM").is_ok_and(|v| v == "Apple_Terminal");
         let truecolor = color
             && !apple

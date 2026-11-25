@@ -37,6 +37,10 @@ Firefox uses WebDriver BiDi on `ws://127.0.0.1:<port>/session`. Rover does not s
 
 Do not report a capability because a specification mentions it. Report it when this adapter handles the response.
 
+## Reading in bulk
+
+The runtime asks for pictures, fonts and style sheets in batches. `BrowserAdapter::read_images` has a sequential default. An adapter whose connection allows concurrent requests, as the Chromium one does, should override it and read the batch at once. The runtime checks the on-disk resource cache before calling the adapter and saves what it returns, so adapters do not cache anything themselves.
+
 ## Process lifetime
 
 `ManagedProcess` starts the browser in its own process group on Unix and signals that group on drop. Windows uses `taskkill /T` and has not been run in this repository. Close the control session with the browser's own close command first when it has one.

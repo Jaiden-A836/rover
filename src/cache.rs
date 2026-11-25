@@ -113,7 +113,9 @@ pub struct PaintSnapshot {
 
 impl PaintSnapshot {
     fn bytes(&self) -> usize {
-        self.band.as_ref().map_or(0, |band| band.image.as_bytes().len())
+        self.band
+            .as_ref()
+            .map_or(0, |band| band.image.as_bytes().len())
     }
 }
 

@@ -12,6 +12,8 @@ Rover does not implement HTML, CSS, or JavaScript. It controls a browser you cho
 - Tabs, location bar, search, back, forward, reload, and stop.
 - Local bookmarks, history, and download records.
 - Compact settings.
+- Open tabs come back on the next start. Turn this off with Restore tabs in settings.
+- Fast loading: pictures, fonts and style sheets are fetched in parallel, nearest the view first, and kept in an on-disk cache.
 - One-file export and import of Rover's own data.
 
 Rover does not include a password manager, an account system, telemetry, ads, or an extension store.
@@ -79,7 +81,7 @@ The adapter guide is [docs/adapters.md](docs/adapters.md).
 
 ## Requirements
 
-- Rust 1.85 or newer.
+- Rust 1.86 or newer.
 - A Chromium-family browser or Firefox.
 
 ## Install
@@ -170,6 +172,17 @@ Rover does not phone home, upload history, or upload bookmarks. History is optio
 
 The selected browser still applies its own policies. Sites can still track you through that browser. Rover does not claim to be more secure than the browser it launches. Clearing cookies on exit uses the browser's cookie command when that command exists. Blocking third-party cookies is requested only when Rover creates a fresh Chromium profile.
 
+## Resource cache
+
+Rover saves the pictures, style sheets and fonts it fetches in `cache/resources/`, so a page opened again, or another page that shares them, does not download them twice. It uses only standard file operations and works the same on every platform.
+
+- Only `http` and `https` addresses are saved. Entries over 12 MB are skipped.
+- Pictures and style sheets stay fresh for 24 hours, fonts for 30 days.
+- The folder is limited to 256 MB. The least recently used entries go first.
+- Every entry is checked on read, so a damaged file is dropped, not shown. Files are written atomically and are readable only by you on Unix.
+- A private session does not use the cache. Settings → Clear cache empties it, and so does quitting with Clear cookies on exit turned on.
+- Deleting the folder at any time is safe.
+
 ## Local data and backups
 
 | File | Contents |
@@ -179,9 +192,10 @@ The selected browser still applies its own policies. Sites can still track you t
 | `history.json` | History |
 | `downloads.json` | Download metadata, not the files |
 | `browsers.json` | Manual browsers and profile overrides |
-| `session.json` | Tab URLs for restore |
+| `session.json` | Open tab URLs, restored on the next start |
 | `profiles/` | Dedicated profiles for the automation adapters |
 | `cache/` | Rover's page cache and the latest screenshot |
+| `cache/resources/` | Pictures, style sheets and fonts saved by address (see below) |
 | `downloads/` | Default download directory |
 
 Export writes one JSON document. The schema is [docs/backup-schema.md](docs/backup-schema.md). Browser profiles are not part of the backup.
@@ -214,7 +228,7 @@ cargo build --release
 - Cross-origin iframes are read from the browser's own frame target (Chromium family only). Their content is drawn, but links, fields and buttons inside them cannot be clicked from Rover. Web fonts also need the Chromium family.
 - Paint order follows CSS in layers within each stacking context: block backgrounds, floats, then inline content, with inline-blocks and flex items painted as units, and positioned elements and z-index above them. A gradient mask or blend mode on an element applies to each item inside it separately, not to the element as one flattened group.
 - Not supported: `backdrop-filter` (the translucent background still draws, but what is behind it is not blurred), conic gradients, filters on text, video playback (a single frame is drawn), and masks that use `mask-size`, `mask-position` or `mask-composite`.
-- Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again.
+- Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again, from the resource cache when the address was saved.
 - Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing). When only part of the page differs, or an image arrives, Rover repaints just those rows of the painted band and keeps the rest. The selected link stays selected when the layout shifts.
 - The drawn view uses Kitty, iTerm2, or Sixel graphics when the terminal answers for them, and half blocks otherwise. `f2` switches to the text view.
 
@@ -222,9 +236,9 @@ cargo build --release
 
 What is tested without a graphics terminal: the layout reader runs against a real headless Chromium; the painter is checked pixel by pixel; and the Kitty, iTerm2 and Sixel output is decoded again with WezTerm's escape parser (`termwiz`, a separate implementation) to confirm each sequence is well formed and carries the right image. None of that runs inside Kitty, iTerm2 or a Sixel terminal, so how those terminals draw, scroll, clear and resize Rover's output is **not verified**.
 
-To check a terminal yourself:
-
 If your terminal supports a graphics protocol but does not answer Rover's queries (common inside tmux), force one with `rover --graphics kitty|iterm2|sixel` or `ROVER_GRAPHICS`. Half blocks are the automatic fallback (including Apple's Terminal.app, in 256 colors); they have only two pixels per cell, so small text is not readable. `--graphics text` forces the text view.
+
+To check a terminal yourself:
 
 1. Run `rover --check-graphics` in the terminal. It prints the protocol it detected, the cell size in pixels, and the size in cells (the page is laid out at the terminal's pixel width divided by its density, which Rover takes from the cell height: 16 pixels is one-to-one) and draws a test card: red top-left, green top-right, blue bottom-left, yellow bottom-right, white border. Resize the window and the card should rescale. `graphics: text` means the terminal answered no protocol.
 2. Run `rover` in Kitty, iTerm2 or WezTerm, or a Sixel terminal such as foot, xterm with `-ti 340`, or Windows Terminal 1.22 or later.

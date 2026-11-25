@@ -377,9 +377,7 @@ fn is_bulk(command: &EngineCommand) -> bool {
 
 fn bulk_tab(command: &EngineCommand) -> Option<&str> {
     match command {
-        EngineCommand::FetchImages { tab, .. } | EngineCommand::FetchFonts { tab, .. } => {
-            Some(tab)
-        }
+        EngineCommand::FetchImages { tab, .. } | EngineCommand::FetchFonts { tab, .. } => Some(tab),
         _ => None,
     }
 }
@@ -399,12 +397,6 @@ fn navigating(command: &EngineCommand) -> Option<&str> {
 /// between downloads.
 fn split_bulk(command: &mut EngineCommand) -> Option<EngineCommand> {
     match command {
-        EngineCommand::FetchImages { tab, images } if images.len() > 1 => {
-            Some(EngineCommand::FetchImages {
-                tab: tab.clone(),
-                images: images.split_off(1),
-            })
-        }
         EngineCommand::FetchFonts { tab, sheets, fonts } if sheets.len() + fonts.len() > 1 => {
             if sheets.len() > 1 {
                 Some(EngineCommand::FetchFonts {
@@ -533,15 +525,21 @@ async fn dispatch(
         }
         EngineCommand::FetchImages { tab, images } => {
             let target = target_of(tabs, &tab)?;
-            for (id, src) in images {
-                let event = match read_one(adapter, &target, &id, &src).await {
-                    Ok(bytes) => decode_ready(src, bytes).await,
-                    Err(err) => EngineEvent::ImageReady {
-                        src,
-                        image: None,
-                        error: Some(err.to_string()),
-                    },
-                };
+            let results = adapter.read_images(&target, images).await;
+            let decoded = futures_util::future::join_all(results.into_iter().map(
+                |(src, result)| async move {
+                    match result {
+                        Ok(bytes) => decode_ready(src, bytes).await,
+                        Err(err) => EngineEvent::ImageReady {
+                            src,
+                            image: None,
+                            error: Some(err.to_string()),
+                        },
+                    }
+                },
+            ))
+            .await;
+            for event in decoded {
                 let _ = events.send(event);
             }
         }

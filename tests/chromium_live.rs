@@ -1017,3 +1017,102 @@ async fn layouts_use_the_whole_requested_viewport() {
     assert_eq!(at(400, 180), [10, 200, 10], "first column");
     assert_eq!(at(1200, 180), [10, 10, 200], "second column");
 }
+
+/// `ROVER_SCENE_URL=https://en.wikipedia.org/wiki/Cheese cargo test --test chromium_live image_read_timing -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "needs network access; set ROVER_SCENE_URL"]
+async fn image_read_timing() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use rover::render::scene::Scene;
+    use std::time::Instant;
+
+    let (Some(browser), Ok(url)) = (first_chromium(), std::env::var("ROVER_SCENE_URL")) else {
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("rover-time-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let text = launched
+        .adapter
+        .page_scene(&tab.target_id, 900, 700)
+        .await
+        .expect("scene");
+    let scene = Scene::parse(&text).expect("parse");
+    let jobs: Vec<(String, String)> = scene.image_sources().into_iter().take(6).collect();
+    let start = Instant::now();
+    let mut one_by_one = 0;
+    for (id, src) in &jobs {
+        if launched
+            .adapter
+            .read_image(&tab.target_id, id, src)
+            .await
+            .is_ok()
+        {
+            one_by_one += 1;
+        }
+    }
+    let serial = start.elapsed();
+    let start = Instant::now();
+    let batch = launched
+        .adapter
+        .read_images(&tab.target_id, jobs.clone())
+        .await;
+    let parallel = start.elapsed();
+    let ok = batch.iter().filter(|(_, r)| r.is_ok()).count();
+    eprintln!(
+        "{} images: one by one {serial:?} ({one_by_one} ok), batched {parallel:?} ({ok} ok)",
+        jobs.len()
+    );
+    let _ = launched.adapter.disconnect().await;
+}
+
+/// `ROVER_SCENE_URL=https://www.bbc.com cargo test --test chromium_live open_timing -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "needs network access; set ROVER_SCENE_URL"]
+async fn open_timing() {
+    use rover::browser::factory::launch;
+    use rover::browser::types::LaunchRequest;
+    use std::time::Instant;
+
+    let (Some(browser), Ok(url)) = (first_chromium(), std::env::var("ROVER_SCENE_URL")) else {
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("rover-open-{}", uuid::Uuid::new_v4()));
+    let request = LaunchRequest {
+        profile_dir: profile.clone(),
+        headless: true,
+        download_dir: profile.join("downloads"),
+        extra_args: Vec::new(),
+        private_session: true,
+        block_third_party_cookies: false,
+    };
+    let mut launched = launch(&browser, request).await.expect("launch");
+    let blank = launched.adapter.create_tab(None).await.expect("tab");
+    let start = Instant::now();
+    let _ = launched.adapter.open_url(&blank.target_id, &url).await;
+    let navigate = start.elapsed();
+    let start = Instant::now();
+    let _ = launched.adapter.page_state(&blank.target_id).await;
+    let state = start.elapsed();
+    let start = Instant::now();
+    let _ = launched.adapter.page_content(&blank.target_id).await;
+    let content = start.elapsed();
+    let start = Instant::now();
+    let _ = launched
+        .adapter
+        .page_scene(&blank.target_id, 900, 700)
+        .await;
+    let scene = start.elapsed();
+    eprintln!("navigate {navigate:?}, state {state:?}, content {content:?}, scene {scene:?}");
+    let _ = launched.adapter.disconnect().await;
+}

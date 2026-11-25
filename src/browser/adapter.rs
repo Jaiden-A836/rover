@@ -116,6 +116,21 @@ pub trait BrowserAdapter: Send {
         src: &str,
     ) -> Result<Vec<u8>, RoverError>;
 
+    /// Read several images, ideally at the same time. Each result is paired
+    /// with its `src`. The default reads them one after another.
+    async fn read_images(
+        &mut self,
+        target: &str,
+        jobs: Vec<(String, String)>,
+    ) -> Vec<(String, Result<Vec<u8>, RoverError>)> {
+        let mut out = Vec::with_capacity(jobs.len());
+        for (id, src) in jobs {
+            let result = self.read_image(target, &id, &src).await;
+            out.push((src, result));
+        }
+        out
+    }
+
     /// Tell the browser where to save downloads.
     async fn set_download_dir(&mut self, path: &Path) -> Result<(), RoverError>;
 

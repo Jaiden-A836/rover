@@ -409,28 +409,36 @@ impl BrowserAdapter for ChromiumAdapter {
         id: &str,
         src: &str,
     ) -> Result<Vec<u8>, RoverError> {
-        if let Some(bytes) = crate::media::data_url_bytes(src) {
-            return Ok(bytes);
-        }
-        if id.is_empty() {
-            // The element belongs to a frame from another site, so only its
-            // address can be fetched.
-            return cdp::load_resource(self.page_mut(target)?, src).await;
-        }
-        let text = cdp::evaluate(self.page_mut(target)?, &image_script(id)).await?;
-        match parse_image_payload(&text)? {
-            ImagePayload::Bytes(bytes) => Ok(bytes),
-            ImagePayload::Pending => Err(RoverError::InvalidInput("image is still loading".into())),
-            ImagePayload::Error(message) => Err(RoverError::Protocol(message)),
-            ImagePayload::Tainted { src: page_src } => {
-                let url = if page_src.is_empty() {
-                    src
-                } else {
-                    page_src.as_str()
-                };
-                cdp::load_resource(self.page_mut(target)?, url).await
+        read_image_from(self.page_mut(target)?, id, src).await
+    }
+
+    async fn read_images(
+        &mut self,
+        target: &str,
+        jobs: Vec<(String, String)>,
+    ) -> Vec<(String, Result<Vec<u8>, RoverError>)> {
+        let Some(page) = self.pages.get(target) else {
+            return jobs
+                .into_iter()
+                .map(|(_, src)| {
+                    (
+                        src,
+                        Err(RoverError::Connection(
+                            "that tab is no longer connected".into(),
+                        )),
+                    )
+                })
+                .collect();
+        };
+        futures_util::future::join_all(jobs.into_iter().map(|(id, src)| async move {
+            let mut result = read_image_from(page, &id, &src).await;
+            if matches!(&result, Err(err) if err.to_string().contains("still loading")) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                result = read_image_from(page, &id, &src).await;
             }
-        }
+            (src, result)
+        }))
+        .await
     }
 
     async fn set_download_dir(&mut self, path: &Path) -> Result<(), RoverError> {
@@ -585,6 +593,31 @@ async fn browser_socket(port: u16) -> Result<(String, String), RoverError> {
     Err(last_error.unwrap_or_else(|| {
         RoverError::Connection("the browser did not open a control endpoint".into())
     }))
+}
+
+async fn read_image_from(page: &WsClient, id: &str, src: &str) -> Result<Vec<u8>, RoverError> {
+    if let Some(bytes) = crate::media::data_url_bytes(src) {
+        return Ok(bytes);
+    }
+    if id.is_empty() {
+        // The element belongs to a frame from another site, so only its
+        // address can be fetched.
+        return cdp::load_resource(page, src).await;
+    }
+    let text = cdp::evaluate(page, &image_script(id)).await?;
+    match parse_image_payload(&text)? {
+        ImagePayload::Bytes(bytes) => Ok(bytes),
+        ImagePayload::Pending => Err(RoverError::InvalidInput("image is still loading".into())),
+        ImagePayload::Error(message) => Err(RoverError::Protocol(message)),
+        ImagePayload::Tainted { src: page_src } => {
+            let url = if page_src.is_empty() {
+                src
+            } else {
+                page_src.as_str()
+            };
+            cdp::load_resource(page, url).await
+        }
+    }
 }
 
 #[cfg(test)]

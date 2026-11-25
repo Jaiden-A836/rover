@@ -198,6 +198,12 @@ impl Debug {
     /// Record one finished frame and how long the draw took.
     pub fn frame(&mut self, took: Duration, now: Instant) {
         self.frames.push_back(now);
+        self.draw_last = took;
+        self.draw_worst = self.draw_worst.max(took);
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
         while self
             .frames
             .front()
@@ -205,8 +211,6 @@ impl Debug {
         {
             self.frames.pop_front();
         }
-        self.draw_last = took;
-        self.draw_worst = self.draw_worst.max(took);
     }
 
     /// Frames drawn in the last second.
@@ -219,6 +223,7 @@ impl Debug {
         if now.duration_since(self.window_start) < Duration::from_secs(1) {
             return;
         }
+        self.prune(now);
         self.rates = self.counts;
         self.counts = [0; 4];
         self.window_start = now;

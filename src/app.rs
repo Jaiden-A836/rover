@@ -627,7 +627,13 @@ impl App {
                     _ = tokio::time::sleep(wait) => Wake::Tick,
                 }
             };
-            needs_draw |= !matches!(wake, Wake::Idle);
+            // A tick repaints only what animates (spinner, caret); a probe
+            // answer changes nothing until it asks for a new reading.
+            needs_draw |= match &wake {
+                Wake::Idle | Wake::Engine(Some(EngineEvent::Probe { .. })) => false,
+                Wake::Tick => self.animating(),
+                _ => true,
+            };
             #[cfg(debug_assertions)]
             self.debug.wake(match &wake {
                 Wake::Terminal(_) => crate::debug::Source::Terminal,
@@ -959,6 +965,14 @@ impl App {
             Action::PlaceCursor(cursor) => self.place_cursor(cursor),
             Action::SuggestMove(delta) => self.move_suggestion(delta),
         }
+    }
+
+    /// True while something on screen changes with time alone.
+    fn animating(&self) -> bool {
+        self.connecting
+            || self.is_loading()
+            || self.typing_due.is_some()
+            || matches!(self.mode, Mode::Prompt(_))
     }
 
     fn on_engine(&mut self, event: EngineEvent) {

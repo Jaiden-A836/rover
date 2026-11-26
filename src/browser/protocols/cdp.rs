@@ -14,6 +14,28 @@ pub async fn evaluate(page: &WsClient, expression: &str) -> Result<String, Rover
     evaluate_as(page, expression, false).await
 }
 
+/// Evaluate an expression that returns a promise and wait for its text result.
+pub async fn evaluate_promise(page: &WsClient, expression: &str) -> Result<String, RoverError> {
+    let result = page
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+            Duration::from_secs(20),
+        )
+        .await?;
+    if let Some(details) = result.get("exceptionDetails") {
+        return Err(RoverError::Protocol(format!(
+            "the page script failed: {details}"
+        )));
+    }
+    json_string(&result)
+        .ok_or_else(|| RoverError::Protocol("the page did not return text Rover can read".into()))
+}
+
 /// Evaluate a script as the user's own action, which lets the page start
 /// sound it would otherwise block.
 pub async fn evaluate_as(

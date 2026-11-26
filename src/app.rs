@@ -2989,7 +2989,8 @@ impl App {
         }
         self.probe_busy = true;
         let id = tab.id.clone();
-        self.send(EngineCommand::Probe { tab: id });
+        let view_y = tab.view_y;
+        self.send(EngineCommand::Probe { tab: id, view_y });
     }
 
     fn on_probe(&mut self, id: &str, rev: u64, quiet: u64) {

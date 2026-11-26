@@ -103,6 +103,10 @@ pub enum EngineCommand {
     Probe {
         /// Rover tab id.
         tab: String,
+        /// Where Rover's view is on the page. The browser page is scrolled to
+        /// match, so content that loads on scroll (comments, lazy pictures)
+        /// loads as it would in a normal window.
+        view_y: f32,
     },
     /// Control the page's video and audio, and read where they are.
     Media {
@@ -531,8 +535,19 @@ async fn dispatch(
             adapter.scroll(&target, delta_y).await?;
             publish_page(adapter, &target, &tab, events).await?;
         }
-        EngineCommand::Probe { tab } => {
+        EngineCommand::Probe { tab, view_y } => {
             let target = target_of(tabs, &tab)?;
+            // Best effort: a browser that cannot run page scripts keeps its place.
+            let _ = adapter
+                .page_script(
+                    &target,
+                    &format!(
+                        "(function(){{var y={};if(Math.abs((window.scrollY||0)-y)>1)window.scrollTo(0,y);return \"1\";}})()",
+                        view_y.max(0.0).round()
+                    ),
+                    false,
+                )
+                .await;
             let text = adapter.page_probe(&target).await?;
             let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
             let _ = events.send(EngineEvent::Probe {

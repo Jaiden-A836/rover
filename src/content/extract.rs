@@ -387,6 +387,36 @@ pub fn image_script(id: &str) -> String {
     )
 }
 
+/// Script that loads a picture by address with the page's own decoder and
+/// returns it as PNG. It reads formats Rover cannot decode itself, such as
+/// AVIF, and works for any host that allows cross-origin reads. The result
+/// arrives as a promise, so it needs an awaiting evaluation.
+pub fn decode_script(url: &str) -> String {
+    let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"new Promise(function(done) {{
+  var fail = function(message) {{ done(JSON.stringify({{ kind: "error", message: message }})); }};
+  var img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = function() {{
+    try {{
+      var max = 1800;
+      var scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight, 1));
+      var canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      var data = canvas.toDataURL("image/png");
+      done(JSON.stringify({{ kind: "png", data: data.slice(data.indexOf(",") + 1) }}));
+    }} catch (e) {{ fail(String(e)); }}
+  }};
+  img.onerror = function() {{ fail("the page could not read this picture"); }};
+  setTimeout(function() {{ fail("the picture took too long"); }}, 12000);
+  img.src = {url};
+}})"#
+    )
+}
+
 /// Parse the JSON text returned by [`image_script`].
 pub fn parse_image_payload(json_text: &str) -> Result<ImagePayload, RoverError> {
     let value: serde_json::Value = serde_json::from_str(json_text)

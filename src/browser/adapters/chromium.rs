@@ -692,7 +692,7 @@ async fn read_image_from(page: &WsClient, id: &str, src: &str) -> Result<Vec<u8>
     if id.is_empty() {
         // The element belongs to a frame from another site, so only its
         // address can be fetched.
-        return cdp::load_resource(page, src).await;
+        return decode_or_download(page, src).await;
     }
     let text = cdp::evaluate(page, &image_script(id)).await?;
     match parse_image_payload(&text)? {
@@ -705,9 +705,22 @@ async fn read_image_from(page: &WsClient, id: &str, src: &str) -> Result<Vec<u8>
             } else {
                 page_src.as_str()
             };
-            cdp::load_resource(page, url).await
+            decode_or_download(page, url).await
         }
     }
+}
+
+/// Let the browser decode a picture the page cannot read directly. Its answer
+/// covers formats Rover cannot open, such as AVIF; the plain download is the
+/// fallback for hosts that refuse cross-origin reads.
+async fn decode_or_download(page: &WsClient, url: &str) -> Result<Vec<u8>, RoverError> {
+    if url.starts_with("http") {
+        let text = cdp::evaluate_promise(page, &crate::content::extract::decode_script(url)).await;
+        if let Ok(ImagePayload::Bytes(bytes)) = text.and_then(|text| parse_image_payload(&text)) {
+            return Ok(bytes);
+        }
+    }
+    cdp::load_resource(page, url).await
 }
 
 #[cfg(test)]

@@ -224,6 +224,40 @@ impl Grid {
         Self::build(&DynamicImage::ImageRgba8(padded), cols, rows as u16)
     }
 
+    /// This grid with the cell rows `from..to` rebuilt from `image`, the same
+    /// band after a change confined to those rows. The rows next to them are
+    /// redone too, since sharpening carries the change a little way out.
+    /// Falls back to a full build when the shape no longer lines up.
+    pub fn patch(&self, image: &DynamicImage, cols: u16, bg: [u8; 3], from: u16, to: u16) -> Self {
+        let cell_h = u32::from(super::graphics::HALFBLOCK_CELL.1);
+        let rows = image.height().div_ceil(cell_h).max(1);
+        if self.width != cols || u32::from(self.height) != rows || from >= to || to > self.height {
+            return Self::band(image, cols, bg);
+        }
+        let (from, to) = (from.saturating_sub(1), (to + 1).min(self.height));
+        let lo = from.saturating_sub(1);
+        let hi = (to + 1).min(self.height);
+        let top = u32::from(lo) * cell_h;
+        let bottom = (u32::from(hi) * cell_h).min(image.height());
+        let strip = Self::band(
+            &image.crop_imm(0, top, image.width(), bottom - top),
+            cols,
+            bg,
+        );
+        let mut cells = self.cells.clone();
+        let w = usize::from(cols);
+        for row in from..to {
+            let src = usize::from(row - lo) * w;
+            let dst = usize::from(row) * w;
+            cells[dst..dst + w].copy_from_slice(&strip.cells[src..src + w]);
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            cells,
+        }
+    }
+
     /// Cells across.
     pub fn width(&self) -> u16 {
         self.width
@@ -793,6 +827,35 @@ mod tests {
 
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn a_patched_grid_matches_a_full_build() {
+        set_indexed(false);
+        let mut img = image::RgbaImage::from_fn(32, 96, |x, y| {
+            Rgba([
+                (x * 7 % 256) as u8,
+                (y * 5 % 256) as u8,
+                ((x ^ y) * 3 % 256) as u8,
+                255,
+            ])
+        });
+        let before = Grid::band(&DynamicImage::ImageRgba8(img.clone()), 4, [255; 3]);
+        for y in 32..64 {
+            for x in 0..32 {
+                img.put_pixel(x, y, Rgba([200, (x * 8) as u8, 30, 255]));
+            }
+        }
+        let img = DynamicImage::ImageRgba8(img);
+        let full = Grid::band(&img, 4, [255; 3]);
+        let patched = before.patch(&img, 4, [255; 3], 2, 4);
+        let key = |g: &Grid| {
+            g.cells
+                .iter()
+                .map(|c| (c.symbol, c.fg, c.bg))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(&patched), key(&full));
+    }
 
     #[test]
     fn flat_colour_is_a_solid_cell() {

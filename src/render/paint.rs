@@ -115,17 +115,36 @@ fn options() -> &'static usvg::Options<'static> {
 
 /// Paint one band of the page.
 pub fn paint_band(request: &BandRequest) -> Result<Band, String> {
+    paint_region(request, 0.0, request.scene.width, &|_| true, true)
+}
+
+/// Paint one band, but only the page columns `left..left + width`.
+fn paint_region(
+    request: &BandRequest,
+    left: f32,
+    width: f32,
+    keep: &dyn Fn(usize) -> bool,
+    background: bool,
+) -> Result<Band, String> {
     let scene = &request.scene;
     let top = request.top.max(0.0);
     let height = request.height.min((scene.height - top).max(1.0)).max(1.0);
     let mut scale = request.scale.clamp(0.25, 3.0);
-    let max_scale = MAX_EDGE as f32 / scene.width.max(height);
+    let max_scale = MAX_EDGE as f32 / width.max(height);
     if scale > max_scale {
         scale = max_scale;
     }
-    let pixel_w = (scene.width * scale).ceil().max(1.0) as u32;
+    let pixel_w = (width * scale).ceil().max(1.0) as u32;
     let pixel_h = (height * scale).ceil().max(1.0) as u32;
-    let svg = build_svg(scene, &request.images, top, height);
+    let svg = build_svg(
+        scene,
+        &request.images,
+        (left, width),
+        top,
+        height,
+        keep,
+        background,
+    );
     let with_fonts;
     let chosen = match &request.fonts {
         Some(db) => {
@@ -142,10 +161,8 @@ pub fn paint_band(request: &BandRequest) -> Result<Band, String> {
         .map_err(|err| format!("the page could not be painted: {err}"))?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixel_w, pixel_h)
         .ok_or_else(|| "the page is too large to paint".to_string())?;
-    let transform = resvg::tiny_skia::Transform::from_scale(
-        pixel_w as f32 / scene.width,
-        pixel_h as f32 / height,
-    );
+    let transform =
+        resvg::tiny_skia::Transform::from_scale(pixel_w as f32 / width, pixel_h as f32 / height);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     let buffer = RgbaImage::from_raw(pixel_w, pixel_h, pixmap.take())
         .ok_or_else(|| "the painted page was incomplete".to_string())?;
@@ -159,6 +176,15 @@ pub fn paint_band(request: &BandRequest) -> Result<Band, String> {
 
 /// Repaint only the rows of `band` that cover `span` (CSS pixels on the page)
 /// and keep the rest of its pixels.
+/// The pixel rows of `band` that a repaint of the page span `span` replaces.
+pub fn patch_rows(band: &Band, span: (f32, f32)) -> (u32, u32) {
+    let rows = band.image.height();
+    let per_css = rows as f32 / band.height.max(1.0);
+    let first = (((span.0 - band.top) * per_css).floor() - 2.0).clamp(0.0, rows as f32) as u32;
+    let last = (((span.1 - band.top) * per_css).ceil() + 2.0).clamp(0.0, rows as f32) as u32;
+    (first, last)
+}
+
 pub fn patch_band(
     band: &Band,
     scene: &Arc<Scene>,
@@ -166,23 +192,92 @@ pub fn patch_band(
     span: (f32, f32),
     fonts: Option<Arc<fontdb::Database>>,
 ) -> Result<Band, String> {
-    let rows = band.image.height();
-    let per_css = rows as f32 / band.height.max(1.0);
-    let first = (((span.0 - band.top) * per_css).floor() - 2.0).clamp(0.0, rows as f32) as u32;
-    let last = (((span.1 - band.top) * per_css).ceil() + 2.0).clamp(0.0, rows as f32) as u32;
+    patch_band_cols(band, scene, images, span, None, fonts)
+}
+
+/// Like `patch_band`, and when `cols` is given (page x range) repaint only
+/// those columns too, so a small player does not repaint what sits beside it.
+pub fn patch_band_cols(
+    band: &Band,
+    scene: &Arc<Scene>,
+    images: HashMap<String, Arc<DynamicImage>>,
+    span: (f32, f32),
+    cols: Option<(f32, f32)>,
+    fonts: Option<Arc<fontdb::Database>>,
+) -> Result<Band, String> {
+    let (first, last) = patch_rows(band, span);
+    let per_css = band.image.height() as f32 / band.height.max(1.0);
     if last <= first {
         return Ok(band.clone());
     }
-    let strip = paint_band(&BandRequest {
+    let wide = band.image.width();
+    let (x0, x1) = match cols {
+        Some((a, b)) if a.is_finite() && b.is_finite() => (
+            ((a * band.scale).floor() - 2.0).clamp(0.0, wide as f32) as u32,
+            ((b * band.scale).ceil() + 2.0).clamp(0.0, wide as f32) as u32,
+        ),
+        _ => (0, wide),
+    };
+    if x1 <= x0 {
+        return Ok(band.clone());
+    }
+    let request = BandRequest {
         scene: scene.clone(),
         images,
         top: band.top + first as f32 / per_css,
         height: (last - first) as f32 / per_css,
         scale: band.scale,
         fonts,
-    })?;
+    };
+    let left = x0 as f32 / band.scale;
+    let across = (x1 - x0) as f32 / band.scale;
+    let (strip_top, strip_h) = (request.top, request.height);
+    let live = live_frame(&request, (left, across), (strip_top, strip_h));
+    let strip = match &live {
+        None => paint_region(&request, left, across, &|_| true, true)?,
+        Some(live) => {
+            // The picture is drawn by hand between what lies under it and
+            // what lies over it, which is far cheaper than having the
+            // renderer decode, scale and clip it.
+            let at = live.index;
+            let mut canvas = paint_region(&request, left, across, &|i| i < at, true)?
+                .image
+                .to_rgba8();
+            let k = band.scale;
+            let (fx, fy, fw, fh) = live.place;
+            blit_frame(
+                &mut canvas,
+                &live.frame,
+                ((fx - left) * k, (fy - strip_top) * k, fw * k, fh * k),
+                (
+                    (live.rect.x - left) * k,
+                    (live.rect.y - strip_top) * k,
+                    live.rect.w * k,
+                    live.rect.h * k,
+                ),
+            );
+            if scene.items[at + 1..]
+                .iter()
+                .any(|item| item.rect().touches_span(strip_top, strip_top + strip_h))
+            {
+                let over = paint_region(&request, left, across, &|i| i > at, false)?;
+                image::imageops::overlay(&mut canvas, &over.image.to_rgba8(), 0, 0);
+            }
+            Band {
+                top: strip_top,
+                height: strip_h,
+                scale: band.scale,
+                image: Arc::new(DynamicImage::ImageRgba8(canvas)),
+            }
+        }
+    };
     let mut pixels = band.image.to_rgba8();
-    image::imageops::replace(&mut pixels, &strip.image.to_rgba8(), 0, i64::from(first));
+    image::imageops::replace(
+        &mut pixels,
+        &strip.image.to_rgba8(),
+        i64::from(x0),
+        i64::from(first),
+    );
     Ok(Band {
         top: band.top,
         height: band.height,
@@ -191,11 +286,114 @@ pub fn patch_band(
     })
 }
 
+/// Name prefix of the pictures that stand for a playing video.
+const LIVE_PREFIX: &str = "rover-video:";
+
+/// A playing video picture that can be drawn straight onto a strip.
+struct LiveFrame {
+    index: usize,
+    rect: Rect,
+    frame: Arc<DynamicImage>,
+    /// Where the picture sits: x, y, width, height in CSS pixels.
+    place: (f32, f32, f32, f32),
+}
+
+/// The first playing video picture in a strip that is a plain picture. Opacity,
+/// filters, tints, tiling and effects need the full renderer.
+fn live_frame(
+    request: &BandRequest,
+    (left, width): (f32, f32),
+    (top, height): (f32, f32),
+) -> Option<LiveFrame> {
+    for (index, item) in request.scene.items.iter().enumerate() {
+        let Item::Image {
+            rect,
+            src,
+            fit,
+            o,
+            fl,
+            pos,
+            sz,
+            rep,
+            tint,
+            fx,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if !src.starts_with(LIVE_PREFIX) {
+            continue;
+        }
+        let Some(frame) = request.images.get(src) else {
+            continue;
+        };
+        let plain = *o >= 0.99
+            && fl.is_empty()
+            && tint.is_none()
+            && fx.is_none()
+            && matches!(rep.as_str(), "" | "no-repeat")
+            && matches!(fit.as_str(), "fill" | "contain" | "cover" | "");
+        let inside = rect.x >= left
+            && rect.x + rect.w <= left + width
+            && rect.y >= top
+            && rect.y + rect.h <= top + height;
+        if plain && inside && rect.w >= 1.0 && rect.h >= 1.0 {
+            let size = (frame.width() as f32, frame.height() as f32);
+            return Some(LiveFrame {
+                index,
+                rect: *rect,
+                frame: frame.clone(),
+                place: image_frame(*rect, size, fit, *pos, *sz),
+            });
+        }
+    }
+    None
+}
+
+/// Scale `frame` into `place` on `canvas` (x, y, width, height in pixels) and
+/// cut it off at `bounds`, the picture's box in the same pixels.
+fn blit_frame(
+    canvas: &mut RgbaImage,
+    frame: &DynamicImage,
+    place: (f32, f32, f32, f32),
+    bounds: (f32, f32, f32, f32),
+) {
+    let dw = place.2.round().max(1.0) as u32;
+    let dh = place.3.round().max(1.0) as u32;
+    let scaled = image::imageops::resize(
+        &frame.to_rgba8(),
+        dw,
+        dh,
+        image::imageops::FilterType::Triangle,
+    );
+    let (px, py) = (place.0.round() as i64, place.1.round() as i64);
+    let x0 = px.max(bounds.0.round() as i64);
+    let y0 = py.max(bounds.1.round() as i64);
+    let x1 = (px + i64::from(dw)).min((bounds.0 + bounds.2).round() as i64);
+    let y1 = (py + i64::from(dh)).min((bounds.1 + bounds.3).round() as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let part = image::imageops::crop_imm(
+        &scaled,
+        (x0 - px) as u32,
+        (y0 - py) as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    )
+    .to_image();
+    image::imageops::overlay(canvas, &part, x0, y0);
+}
+
 fn build_svg(
     scene: &Scene,
     images: &HashMap<String, Arc<DynamicImage>>,
+    (left, width): (f32, f32),
     top: f32,
     height: f32,
+    keep: &dyn Fn(usize) -> bool,
+    background: bool,
 ) -> String {
     let bottom = top + height;
     let mut defs = String::new();
@@ -204,16 +402,23 @@ fn build_svg(
     let mut gradients = 0usize;
     let mut effects: HashMap<String, usize> = HashMap::new();
     let mut filters = 0usize;
-    let _ = write!(
-        body,
-        r#"<rect x="0" y="{top}" width="{w}" height="{height}" fill="{bg}"{op}/>"#,
-        w = scene.width,
-        bg = hex(scene.bg),
-        op = opacity_attr("fill-opacity", scene.bg[3]),
-    );
-    for item in &scene.items {
+    if background {
+        let _ = write!(
+            body,
+            r#"<rect x="{left}" y="{top}" width="{width}" height="{height}" fill="{bg}"{op}/>"#,
+            bg = hex(scene.bg),
+            op = opacity_attr("fill-opacity", scene.bg[3]),
+        );
+    }
+    for (index, item) in scene.items.iter().enumerate() {
         let rect = item.rect();
-        if !rect.touches_span(top, bottom) || rect.w <= 0.0 || rect.h <= 0.0 {
+        if !keep(index)
+            || !rect.touches_span(top, bottom)
+            || rect.x >= left + width
+            || rect.x + rect.w <= left
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+        {
             continue;
         }
         let clip = match item {
@@ -340,8 +545,7 @@ fn build_svg(
         }
     }
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{height}" viewBox="0 {top} {w} {height}"><defs>{defs}</defs>{body}</svg>"#,
-        w = scene.width,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{width}" height="{height}" viewBox="{left} {top} {width} {height}"><defs>{defs}</defs>{body}</svg>"#,
     )
 }
 
@@ -932,11 +1136,20 @@ fn paint_image(body: &mut String, defs: &mut String, counter: &mut usize, p: &Im
     let id = *counter;
     *counter += 1;
     let radius = p.radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
-    let _ = write!(
-        defs,
-        r#"<clipPath id="i{id}"><rect x="{}" y="{}" width="{}" height="{}" rx="{radius}"/></clipPath>"#,
-        rect.x, rect.y, rect.w, rect.h
-    );
+    // A clip makes the renderer paint the picture on a layer of its own and
+    // mask it. Skip that when the picture already sits inside its box.
+    let inside = x >= rect.x - 0.01
+        && y >= rect.y - 0.01
+        && x + w <= rect.x + rect.w + 0.01
+        && y + h <= rect.y + rect.h + 0.01;
+    let clipped = radius > 0.0 || !inside;
+    if clipped {
+        let _ = write!(
+            defs,
+            r#"<clipPath id="i{id}"><rect x="{}" y="{}" width="{}" height="{}" rx="{radius}"/></clipPath>"#,
+            rect.x, rect.y, rect.w, rect.h
+        );
+    }
     let mut open = String::new();
     if let Some(color) = p.tint {
         let _ = write!(
@@ -947,7 +1160,11 @@ fn paint_image(body: &mut String, defs: &mut String, counter: &mut usize, p: &Im
         );
         let _ = write!(open, r#"<g filter="url(#t{id})">"#);
     }
-    let _ = write!(body, r#"<g clip-path="url(#i{id})">{open}"#);
+    if clipped {
+        let _ = write!(body, r#"<g clip-path="url(#i{id})">{open}"#);
+    } else {
+        let _ = write!(body, "<g>{open}");
+    }
     let image = format!(
         r#"<image width="{w}" height="{h}" opacity="{}" preserveAspectRatio="none" xlink:href="{url}"/>"#,
         p.opacity
@@ -1346,6 +1563,73 @@ mod tests {
         );
         let p = image.get_pixel(40, 40).0;
         assert!(p[0] > 180 && p[1] < 40 && p[2] < 40, "{p:?}");
+    }
+
+    #[test]
+    fn patching_only_some_columns_matches_a_full_repaint() {
+        let before = r#"{"width":200,"height":400,"bg":[255,255,255,255],"items":[
+          {"t":"box","x":150,"y":300,"w":40,"h":40,"bg":[10,20,30,255]},
+          {"t":"box","x":20,"y":300,"w":100,"h":40,"bg":[200,0,0,255]}]}"#;
+        let after = before.replace("[200,0,0,255]", "[0,160,0,255]");
+        let old = Arc::new(Scene::parse(before).unwrap());
+        let new = Arc::new(Scene::parse(&after).unwrap());
+        let request = |scene: &Arc<Scene>| BandRequest {
+            scene: scene.clone(),
+            images: HashMap::new(),
+            top: 0.0,
+            height: 400.0,
+            scale: 1.5,
+            fonts: None,
+        };
+        let band = paint_band(&request(&old)).unwrap();
+        let patched = patch_band_cols(
+            &band,
+            &new,
+            HashMap::new(),
+            (300.0, 340.0),
+            Some((20.0, 120.0)),
+            None,
+        )
+        .unwrap();
+        let full = paint_band(&request(&new)).unwrap();
+        assert_eq!(
+            patched.image.to_rgba8().as_raw(),
+            full.image.to_rgba8().as_raw()
+        );
+    }
+
+    #[test]
+    fn a_playing_video_is_drawn_straight_onto_the_patch() {
+        let json = r#"{"width":200,"height":200,"bg":[255,255,255,255],"items":[
+          {"t":"img","x":40,"y":60,"w":100,"h":60,"src":"rover-video:v","fit":"fill"}]}"#;
+        let scene = Arc::new(Scene::parse(json).unwrap());
+        let frame = |c: [u8; 4]| {
+            let mut images = HashMap::new();
+            images.insert("rover-video:v".to_string(), solid(16, 16, c));
+            BandRequest {
+                scene: scene.clone(),
+                images,
+                top: 0.0,
+                height: 200.0,
+                scale: 2.0,
+                fonts: None,
+            }
+        };
+        let band = paint_band(&frame([255, 0, 0, 255])).unwrap();
+        let patched = patch_band_cols(
+            &band,
+            &scene,
+            frame([0, 0, 255, 255]).images,
+            (60.0, 120.0),
+            Some((40.0, 140.0)),
+            None,
+        )
+        .unwrap();
+        let pixels = patched.image.to_rgba8();
+        let inside = pixels.get_pixel(180, 180).0;
+        assert!(inside[2] > 240 && inside[0] < 15, "{inside:?}");
+        assert_eq!(pixels.get_pixel(10, 10).0, [255, 255, 255, 255]);
+        assert_eq!(pixels.get_pixel(290, 180).0, [255, 255, 255, 255]);
     }
 
     #[test]

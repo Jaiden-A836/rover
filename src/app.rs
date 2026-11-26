@@ -175,9 +175,9 @@ struct Playback {
 }
 
 impl Playback {
-    /// Time between pictures: about ten a second.
+    /// Least time between pictures. The page answers only when the frame is new.
     fn gap(&self) -> Duration {
-        Duration::from_millis(25)
+        Duration::from_millis(16)
     }
 
     /// The page says media is playing, so start asking for pictures.
@@ -276,6 +276,8 @@ pub struct App {
     /// With `raster_dirty`: repaint everything, not just `raster_span`.
     raster_full: bool,
     raster_span: Option<(f32, f32)>,
+    /// The page columns `raster_span` covers, or unbounded.
+    raster_cols: Option<(f32, f32)>,
     scene_busy: bool,
     probe_busy: bool,
     /// Video and audio the page is playing.
@@ -429,6 +431,7 @@ impl App {
             raster_dirty: false,
             raster_full: false,
             raster_span: None,
+            raster_cols: None,
             scene_busy: false,
             probe_busy: false,
             playback: Playback::default(),
@@ -1175,12 +1178,40 @@ impl App {
             tab,
             id: None,
             action: crate::playback::MediaAction::Poll,
-            frame: if self.rendered_active() {
+            frame: if self.rendered_active() && self.video_in_view() {
                 crate::playback::FRAME_WIDTH
             } else {
                 0
             },
         });
+    }
+
+    /// Whether the playing picture is on screen, or not known yet. A video
+    /// scrolled out of sight is not worth capturing and painting.
+    fn video_in_view(&self) -> bool {
+        let (Some(geom), Some(tab), Some(report)) = (
+            self.page_geom,
+            self.tabs.current(),
+            self.playback.report.as_ref(),
+        ) else {
+            return true;
+        };
+        let Some(scene) = tab.scene.as_ref() else {
+            return true;
+        };
+        let (top, bottom) = (tab.view_y, tab.view_y + geom.vh);
+        let mut known = false;
+        for item in &scene.items {
+            if let crate::render::scene::Item::Image { id, rect, .. } = item {
+                if *id == report.id {
+                    known = true;
+                    if rect.touches_span(top, bottom) {
+                        return true;
+                    }
+                }
+            }
+        }
+        !known
     }
 
     fn on_media(
@@ -1238,6 +1269,7 @@ impl App {
             return;
         };
         let mut span: Option<(f32, f32)> = None;
+        let mut cols: Option<(f32, f32)> = None;
         let mut retarget = false;
         for item in &scene.items {
             if let crate::render::scene::Item::Image {
@@ -1252,6 +1284,10 @@ impl App {
                     span = Some(match span {
                         Some((a, b)) => (a.min(rect.y), b.max(rect.y + rect.h)),
                         None => (rect.y, rect.y + rect.h),
+                    });
+                    cols = Some(match cols {
+                        Some((a, b)) => (a.min(rect.x), b.max(rect.x + rect.w)),
+                        None => (rect.x, rect.x + rect.w),
                     });
                 }
             }
@@ -1271,7 +1307,7 @@ impl App {
             }
         }
         match span {
-            Some((a, b)) if current => self.mark_span(a, b),
+            Some((a, b)) if current => self.mark_area(a, b, cols),
             Some(_) => {}
             None if current && self.playback.rescanned.insert(id.to_string()) => {
                 // The page has no picture item for this player yet, because it
@@ -3276,12 +3312,24 @@ impl App {
         self.raster_dirty = true;
         self.raster_full = true;
         self.raster_span = None;
+        self.raster_cols = None;
     }
 
     /// Something changed between `from` and `to` (page pixels) only.
     fn mark_span(&mut self, from: f32, to: f32) {
+        self.mark_area(from, to, None);
+    }
+
+    /// Note that the page changed between `from` and `to` (and, when known,
+    /// only within the columns `cols`), so just that much is repainted.
+    fn mark_area(&mut self, from: f32, to: f32, cols: Option<(f32, f32)>) {
         self.raster_dirty = true;
         if !self.raster_full {
+            let cols = cols.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+            self.raster_cols = Some(match (self.raster_span, self.raster_cols) {
+                (Some(_), Some((a, b))) => (a.min(cols.0), b.max(cols.1)),
+                _ => cols,
+            });
             self.raster_span = Some(match self.raster_span {
                 Some((a, b)) => (a.min(from), b.max(to)),
                 None => (from, to),
@@ -3486,6 +3534,8 @@ impl App {
             (true, false, Some(span), Some(band)) => Some((span, band)),
             _ => None,
         };
+        // The cells already built, so a patch redoes only the rows it touched.
+        let old_grid = tab.grid.clone();
         let (top, height) = match &patch {
             Some((_, band)) => (band.top, band.height),
             None if self.graphics.is_halfblocks() || self.graphics.reuses_bands() => {
@@ -3532,23 +3582,38 @@ impl App {
         self.raster_dirty = false;
         self.raster_full = false;
         self.raster_span = None;
+        let cols = self.raster_cols.take();
         #[cfg(debug_assertions)]
         let is_patch = patch.is_some();
         tokio::task::spawn_blocking(move || {
             #[cfg(debug_assertions)]
             let started = Instant::now();
+            let rows = patch.as_ref().map(|(span, band)| {
+                let (first, last) = paint::patch_rows(band, *span);
+                let cell_h = u32::from(ui::graphics::HALFBLOCK_CELL.1);
+                (
+                    (first / cell_h) as u16,
+                    last.div_ceil(cell_h).min(u32::from(u16::MAX)) as u16,
+                )
+            });
             let result = match patch {
-                Some((span, band)) => {
-                    paint::patch_band(&band, &request.scene, request.images, span, request.fonts)
-                }
+                Some((span, band)) => paint::patch_band_cols(
+                    &band,
+                    &request.scene,
+                    request.images,
+                    span,
+                    cols,
+                    request.fonts,
+                ),
                 None => paint::paint_band(&request),
             };
             #[cfg(debug_assertions)]
             let painted = started.elapsed();
             let grid = match (&result, cells) {
-                (Ok(band), Some((cols, bg))) => {
-                    Some(Arc::new(ui::dots::Grid::band(&band.image, cols, bg)))
-                }
+                (Ok(band), Some((cols, bg))) => Some(Arc::new(match (&old_grid, rows) {
+                    (Some(old), Some((from, to))) => old.patch(&band.image, cols, bg, from, to),
+                    _ => ui::dots::Grid::band(&band.image, cols, bg),
+                })),
                 _ => None,
             };
             #[cfg(debug_assertions)]

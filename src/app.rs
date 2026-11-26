@@ -155,6 +155,17 @@ const VIDEO_KEY: &str = "rover-video:";
 /// Shown when the browser plays a video but will not hand over its picture.
 const NO_PICTURE: &str = "This site does not let Rover read the picture; sound still plays.";
 
+/// A picture of the page asked of the browser.
+struct CaptureJob {
+    tab: String,
+    scene: Arc<Scene>,
+    region: [f64; 4],
+    /// The band a strip is put into, when this is not the whole band.
+    band: Option<paint::Band>,
+    #[cfg(debug_assertions)]
+    started: Instant,
+}
+
 /// Playback of the page's video and audio.
 #[derive(Debug, Default)]
 struct Playback {
@@ -283,6 +294,12 @@ pub struct App {
     /// Video and audio the page is playing.
     playback: Playback,
     /// When the page layout was last read, and how many reads in a row changed it.
+    /// The browser picture being waited for.
+    capture: Option<CaptureJob>,
+    /// The browser could not take pictures of pages: Rover paints them.
+    native_failed: bool,
+    /// Pictures in a row the browser could not take.
+    native_errors: u8,
     /// Timing of page-change probes and scene rereads.
     refresh: crate::refresh::Refresh,
     /// Keys go to the focused page element instead of Rover.
@@ -435,6 +452,9 @@ impl App {
             scene_busy: false,
             probe_busy: false,
             playback: Playback::default(),
+            capture: None,
+            native_failed: false,
+            native_errors: 0,
             refresh: crate::refresh::Refresh::new(Instant::now()),
             typing: false,
             typing_due: None,
@@ -581,6 +601,7 @@ impl App {
             SettingKey::Sidebar => format!("{:?}", self.settings.interface.sidebar).to_lowercase(),
             SettingKey::Headless => on_off(self.settings.browser.headless),
             SettingKey::MuteAudio => on_off(self.settings.browser.mute_audio),
+            SettingKey::NativePicture => on_off(self.settings.browser.native_picture),
             SettingKey::ProtectedVideo => on_off(self.settings.browser.protected_video),
             SettingKey::DownloadDir => self
                 .settings
@@ -669,9 +690,10 @@ impl App {
             #[cfg(debug_assertions)]
             {
                 let summary = format!(
-                    "mode {} tabs {} status {:?}",
+                    "mode {} tabs {} view_y {:?} status {:?}",
                     self.mode_name(),
                     self.tabs.tabs.len(),
+                    self.tabs.current().map(|tab| tab.view_y),
                     self.status
                 );
                 self.debug.roll(Instant::now(), &summary);
@@ -1369,16 +1391,26 @@ impl App {
                 self.connecting = false;
                 self.scene_busy = false;
                 self.probe_busy = false;
+                if self.capture.take().is_some() {
+                    self.raster_busy = false;
+                    self.mark_full();
+                }
                 self.refresh.failed(Instant::now());
                 self.fail(message);
             }
             EngineEvent::Disconnected => {
                 self.connected = false;
                 self.connecting = false;
+                self.capture = None;
+                self.raster_busy = false;
                 self.fail("The browser disconnected. Press r to reconnect.".into());
             }
             EngineEvent::TabOpened { tab, url, title } => self.install_tab(tab, url, title),
             EngineEvent::TabClosed { tab } => {
+                if self.capture.as_ref().is_some_and(|job| job.tab == tab) {
+                    self.capture = None;
+                    self.raster_busy = false;
+                }
                 self.tabs.close(&tab);
                 if self.tabs.tabs.is_empty() {
                     self.tabs = TabSet::with_welcome(PageContent::welcome(1));
@@ -1406,6 +1438,7 @@ impl App {
                 image,
                 asked,
             } => self.on_media(&tab, report, image, asked),
+            EngineEvent::Captured { tab, region, image } => self.on_captured(&tab, region, image),
             EngineEvent::ImageReady { src, image, error } => self.install_image(src, image, error),
             EngineEvent::SheetReady { url, css } => {
                 if self.fonts.insert_sheet(&url, css.as_deref()) {
@@ -2125,6 +2158,11 @@ impl App {
             }
             SettingKey::Headless => self.settings.browser.headless ^= true,
             SettingKey::MuteAudio => self.settings.browser.mute_audio ^= true,
+            SettingKey::NativePicture => {
+                self.settings.browser.native_picture ^= true;
+                self.native_failed = false;
+                self.mark_full();
+            }
             SettingKey::ProtectedVideo => self.settings.browser.protected_video ^= true,
             SettingKey::SearchName => self.cycle_search(forward),
             _ => {}
@@ -3540,7 +3578,9 @@ impl App {
         if stale_width || self.view_left_window() {
             self.refresh_scene();
         }
-        self.request_scene_images();
+        if !self.native_active() {
+            self.request_scene_images();
+        }
         self.spawn_raster();
     }
 
@@ -3559,6 +3599,126 @@ impl App {
         let near = geom.vh * 0.5;
         (top > 0.0 && tab.view_y - near < top)
             || (bottom < scene.height - 1.0 && tab.view_y + geom.vh + near > bottom)
+    }
+
+    /// Whether pages are shown as the browser draws them, not painted by Rover.
+    fn native_active(&self) -> bool {
+        self.settings.browser.native_picture
+            && !self.native_failed
+            && self.capabilities.screenshots
+            && !self.graphics.is_halfblocks()
+    }
+
+    /// Ask the browser for a picture of the band, or of the part of it that
+    /// changed.
+    fn send_capture(
+        &mut self,
+        scene: Arc<Scene>,
+        tab: String,
+        (top, height): (f32, f32),
+        scale: f32,
+        patch: Option<((f32, f32), paint::Band)>,
+        cols: Option<(f32, f32)>,
+    ) {
+        let width = scene.width.max(1.0);
+        let (region, pixel_width, band) = match patch {
+            Some((span, band)) => {
+                let (first, last) = paint::patch_rows(&band, span);
+                let per_css = band.image.height() as f32 / band.height.max(1.0);
+                let y0 = band.top + first as f32 / per_css;
+                let h = (last - first) as f32 / per_css;
+                let (x0, x1) = match cols {
+                    Some((a, b)) if a.is_finite() && b.is_finite() => {
+                        ((a - 2.0).clamp(0.0, width), (b + 2.0).clamp(0.0, width))
+                    }
+                    _ => (0.0, width),
+                };
+                let pixels = ((x1 - x0) * band.scale).round().max(1.0) as u32;
+                (
+                    [x0, y0, (x1 - x0).max(1.0), h.max(1.0)].map(f64::from),
+                    pixels,
+                    Some(band),
+                )
+            }
+            None => {
+                let top = top.max(0.0);
+                let height = height.min((scene.height - top).max(1.0)).max(1.0);
+                let scale = scale.clamp(0.25, 3.0).min(6000.0 / width.max(height));
+                (
+                    [0.0, top, width, height].map(f64::from),
+                    (width * scale).round().max(1.0) as u32,
+                    None,
+                )
+            }
+        };
+        self.capture = Some(CaptureJob {
+            tab: tab.clone(),
+            scene,
+            region,
+            band,
+            #[cfg(debug_assertions)]
+            started: Instant::now(),
+        });
+        self.raster_busy = true;
+        self.raster_dirty = false;
+        self.raster_full = false;
+        self.raster_span = None;
+        self.send(EngineCommand::Capture {
+            tab,
+            region,
+            pixel_width,
+        });
+    }
+
+    /// The browser's picture arrived: put it in the band off the main loop.
+    fn on_captured(
+        &mut self,
+        tab: &str,
+        region: [f64; 4],
+        image: Result<Arc<image::DynamicImage>, String>,
+    ) {
+        let Some(job) = self.capture.take() else {
+            return;
+        };
+        if job.tab != tab || job.region != region {
+            // Not the picture that was asked for: ask again.
+            self.capture = Some(job);
+            return;
+        }
+        let image = match image {
+            Ok(image) => image,
+            Err(message) => {
+                // Try again; after a few failures in a row Rover paints.
+                self.raster_busy = false;
+                self.native_errors = self.native_errors.saturating_add(1);
+                if self.native_errors >= 3 {
+                    self.native_failed = true;
+                    self.status =
+                        format!("Browser pictures failed ({message}). Rover paints pages.");
+                }
+                self.mark_full();
+                return;
+            }
+        };
+        self.native_errors = 0;
+        #[cfg(debug_assertions)]
+        crate::debug::log_line(&format!(
+            "capture {:?} px {}x{} strip {}",
+            job.started.elapsed(),
+            image.width(),
+            image.height(),
+            job.band.is_some()
+        ));
+        let tx = self.raster_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let band = paint::compose_capture(job.band.as_ref(), region, &image);
+            let _ = tx.send(RasterDone {
+                tab: job.tab,
+                scene: job.scene,
+                result: Ok(band),
+                grid: None,
+            });
+        });
     }
 
     fn spawn_raster(&mut self) {
@@ -3604,6 +3764,12 @@ impl App {
             }
             None => ((tab.view_y - geom.vh).max(0.0), geom.vh * 3.0),
         };
+        if self.native_active() {
+            let id = tab.id.clone();
+            let cols = self.raster_cols.take();
+            self.send_capture(scene, id, (top, height), geom.scale, patch, cols);
+            return;
+        }
         let cells = self
             .graphics
             .is_halfblocks()
@@ -4222,6 +4388,170 @@ mod tests {
         });
         assert!(!app.probe_busy);
         assert!(!app.scene_busy);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn native_app() -> (App, Terminal<TestBackend>, std::path::PathBuf) {
+        let (mut app, mut terminal, root) = scrolling_app(100, 30);
+        app.graphics = crate::ui::graphics::Graphics::kitty();
+        app.capabilities = crate::browser::Capabilities::chromium();
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("draw");
+        (app, terminal, root)
+    }
+
+    #[test]
+    fn browser_pictures_are_used_only_where_they_can_be() {
+        let (mut app, _terminal, root) = native_app();
+        assert!(app.native_active());
+        app.settings.browser.native_picture = false;
+        assert!(!app.native_active());
+        app.settings.browser.native_picture = true;
+        app.capabilities = crate::browser::Capabilities::safari();
+        assert!(!app.native_active(), "Safari cannot take pictures");
+        app.capabilities = crate::browser::Capabilities::firefox();
+        assert!(app.native_active());
+        app.native_failed = true;
+        assert!(!app.native_active());
+        app.native_failed = false;
+        app.graphics = crate::ui::graphics::Graphics::halfblocks();
+        assert!(!app.native_active(), "half blocks keep Rover's painter");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_first_picture_asks_for_the_band_around_the_view() {
+        let (mut app, _terminal, root) = native_app();
+        app.after_draw();
+        let job = app.capture.as_ref().expect("a picture was asked for");
+        assert!(app.raster_busy);
+        assert_eq!(job.region[0], 0.0);
+        assert_eq!(job.region[1], 0.0);
+        assert_eq!(job.region[2], 800.0);
+        assert!(job.region[3] >= f64::from(viewport(&app)) * 2.9);
+        assert!(job.band.is_none());
+        // Nothing more is asked while that picture is on its way.
+        let before = job.region;
+        app.after_draw();
+        assert_eq!(app.capture.as_ref().expect("job").region, before);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_browser_picture_becomes_the_band_and_a_change_asks_for_a_strip() {
+        let (mut app, _terminal, root) = native_app();
+        app.after_draw();
+        let region = app.capture.as_ref().expect("job").region;
+        let scale = f64::from(app.page_geom.expect("geometry").scale);
+        let (w, h) = (
+            (region[2] * scale).round() as u32,
+            (region[3] * scale).round() as u32,
+        );
+        let image = Arc::new(image::DynamicImage::new_rgb8(w, h));
+        app.on_captured("t1", region, Ok(image));
+        let done = app.raster_rx.recv().await.expect("band");
+        app.install_raster(done);
+        assert!(!app.raster_busy);
+        let band = app
+            .tabs
+            .current()
+            .and_then(|tab| tab.band.clone())
+            .expect("band");
+        assert_eq!(band.top, 0.0);
+        assert!((f64::from(band.scale) - scale).abs() < 1e-2);
+        // Part of the page changes: only that part is asked for.
+        app.mark_area(100.0, 200.0, Some((50.0, 150.0)));
+        app.after_draw();
+        let strip = app.capture.as_ref().expect("strip job");
+        assert!(strip.band.is_some());
+        assert!(strip.region[1] <= 100.0 && strip.region[1] + strip.region[3] >= 200.0);
+        assert!(strip.region[0] <= 50.0 && strip.region[0] + strip.region[2] >= 150.0);
+        assert!(strip.region[2] < 800.0, "narrow change, narrow picture");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_picture_for_an_old_page_is_dropped() {
+        let (mut app, _terminal, root) = native_app();
+        app.after_draw();
+        let region = app.capture.as_ref().expect("job").region;
+        let image = Arc::new(image::DynamicImage::new_rgb8(
+            region[2] as u32,
+            region[3] as u32,
+        ));
+        app.on_captured("t1", region, Ok(image));
+        // A new page is read before the picture is installed.
+        let scene = Scene::parse(
+            r#"{"width":800,"height":100000,"bg":[255,255,255,255],"items":[],"hits":[]}"#,
+        )
+        .expect("scene");
+        app.install_scene("t1".into(), scene);
+        let done = app.raster_rx.recv().await.expect("band");
+        app.install_raster(done);
+        let tab = app.tabs.current().expect("tab");
+        assert!(tab.band.is_none(), "the old picture was not installed");
+        assert!(app.raster_dirty || app.raster_full);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_picture_for_another_tab_or_region_is_ignored() {
+        let (mut app, _terminal, root) = native_app();
+        app.after_draw();
+        let region = app.capture.as_ref().expect("job").region;
+        let image = Arc::new(image::DynamicImage::new_rgb8(10, 10));
+        app.on_captured("other", region, Ok(image.clone()));
+        app.on_captured("t1", [1.0, 2.0, 3.0, 4.0], Ok(image));
+        assert!(app.capture.is_some());
+        assert!(app.raster_busy);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_fall_back_to_rovers_painter_and_a_good_one_resets() {
+        let (mut app, _terminal, root) = native_app();
+        for round in 1..=3 {
+            app.after_draw();
+            let region = app.capture.as_ref().expect("job").region;
+            app.on_captured("t1", region, Err("no picture".into()));
+            assert!(!app.raster_busy);
+            assert_eq!(app.native_failed, round == 3);
+        }
+        assert!(!app.native_active());
+        assert!(app.status.contains("Rover paints"));
+        let _ = std::fs::remove_dir_all(root);
+        let (mut app, _terminal, root) = native_app();
+        app.after_draw();
+        let region = app.capture.as_ref().expect("job").region;
+        app.on_captured("t1", region, Err("one failure".into()));
+        assert_eq!(app.native_errors, 1);
+        app.after_draw();
+        let region = app.capture.as_ref().expect("job").region;
+        app.on_captured(
+            "t1",
+            region,
+            Ok(Arc::new(image::DynamicImage::new_rgb8(10, 10))),
+        );
+        assert_eq!(app.native_errors, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_command_or_closed_tab_frees_the_capture() {
+        let (mut app, _terminal, root) = native_app();
+        app.after_draw();
+        assert!(app.capture.is_some());
+        app.on_engine(EngineEvent::Failed {
+            message: "gone".into(),
+        });
+        assert!(app.capture.is_none());
+        assert!(!app.raster_busy);
+        app.after_draw();
+        assert!(app.capture.is_some());
+        app.on_engine(EngineEvent::TabClosed { tab: "t1".into() });
+        assert!(app.capture.is_none());
+        assert!(!app.raster_busy);
         let _ = std::fs::remove_dir_all(root);
     }
 

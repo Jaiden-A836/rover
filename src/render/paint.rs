@@ -289,6 +289,36 @@ pub fn patch_band_cols(
     })
 }
 
+/// Build a band from a picture the browser took of `region` (x, y, width,
+/// height in page pixels). With `old`, the picture is a strip that replaces
+/// that part of the old band; otherwise it is the whole band.
+pub fn compose_capture(old: Option<&Band>, region: [f64; 4], image: &DynamicImage) -> Band {
+    let [x, y, w, h] = region;
+    let Some(old) = old else {
+        return Band {
+            top: y as f32,
+            height: h as f32,
+            scale: image.width() as f32 / (w as f32).max(1.0),
+            image: Arc::new(DynamicImage::ImageRgba8(image.to_rgba8())),
+        };
+    };
+    let per_css = old.image.height() as f32 / old.height.max(1.0);
+    let mut pixels = old.image.to_rgba8();
+    let strip = image.to_rgba8();
+    image::imageops::replace(
+        &mut pixels,
+        &strip,
+        (x as f32 * old.scale).round() as i64,
+        ((y as f32 - old.top) * per_css).round() as i64,
+    );
+    Band {
+        top: old.top,
+        height: old.height,
+        scale: old.scale,
+        image: Arc::new(DynamicImage::ImageRgba8(pixels)),
+    }
+}
+
 /// Name prefix of the pictures that stand for a playing video.
 const LIVE_PREFIX: &str = "rover-video:";
 
@@ -1871,5 +1901,59 @@ mod tests {
         // 200 * 100 / 255 is about 78.
         assert!((i32::from(blended[0]) - 78).abs() < 4, "{blended:?}");
         assert_eq!(px(&img, 30, 10)[..3], [200, 100, 50]);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    fn solid(w: u32, h: u32, colour: [u8; 3]) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb(colour)))
+    }
+
+    #[test]
+    fn a_whole_capture_becomes_a_band_at_its_place() {
+        let band = compose_capture(
+            None,
+            [0.0, 400.0, 100.0, 300.0],
+            &solid(200, 600, [9, 9, 9]),
+        );
+        assert_eq!(band.top, 400.0);
+        assert_eq!(band.height, 300.0);
+        assert!((band.scale - 2.0).abs() < 1e-6);
+        assert_eq!(band.image.width(), 200);
+        assert!(matches!(&*band.image, DynamicImage::ImageRgba8(_)));
+    }
+
+    #[test]
+    fn a_strip_replaces_only_its_own_rows_and_columns() {
+        let old = compose_capture(
+            None,
+            [0.0, 100.0, 100.0, 100.0],
+            &solid(100, 100, [0, 0, 0]),
+        );
+        // A 20 x 10 piece at x 30, page y 150 (row 50 of the band).
+        let strip = solid(20, 10, [255, 0, 0]);
+        let band = compose_capture(Some(&old), [30.0, 150.0, 20.0, 10.0], &strip);
+        let pixels = band.image.to_rgba8();
+        assert_eq!(pixels.get_pixel(30, 50).0, [255, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(49, 59).0, [255, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(29, 50).0, [0, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(50, 50).0, [0, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(30, 49).0, [0, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(30, 60).0, [0, 0, 0, 255]);
+        assert_eq!((band.top, band.height, band.scale), (100.0, 100.0, 1.0));
+    }
+
+    #[test]
+    fn strips_follow_the_band_scale() {
+        let old = compose_capture(None, [0.0, 0.0, 100.0, 100.0], &solid(200, 200, [0, 0, 0]));
+        let strip = solid(40, 20, [0, 255, 0]);
+        let band = compose_capture(Some(&old), [10.0, 20.0, 20.0, 10.0], &strip);
+        let pixels = band.image.to_rgba8();
+        assert_eq!(pixels.get_pixel(20, 40).0, [0, 255, 0, 255]);
+        assert_eq!(pixels.get_pixel(19, 40).0, [0, 0, 0, 255]);
     }
 }

@@ -86,6 +86,9 @@ pub struct BrowserSettings {
     /// Start the browser with its sound off.
     #[serde(default)]
     pub mute_audio: bool,
+    /// Show pages in graphics terminals as the browser draws them.
+    #[serde(default = "enabled")]
+    pub native_picture: bool,
     /// Let Chromium fetch its Widevine component so protected video plays.
     #[serde(default = "enabled")]
     pub protected_video: bool,
@@ -170,6 +173,7 @@ impl Default for Settings {
             browser: BrowserSettings {
                 headless: true,
                 mute_audio: false,
+                native_picture: true,
                 protected_video: true,
                 download_dir: None,
             },
@@ -232,6 +236,7 @@ pub enum SettingKey {
     Sidebar,
     Headless,
     MuteAudio,
+    NativePicture,
     ProtectedVideo,
     DownloadDir,
     ClearHistory,
@@ -260,6 +265,7 @@ impl SettingKey {
             Self::Wallpaper,
             Self::Headless,
             Self::MuteAudio,
+            Self::NativePicture,
             Self::ProtectedVideo,
             Self::DownloadDir,
             Self::History,
@@ -298,6 +304,7 @@ impl SettingKey {
             Self::Sidebar => "Sidebar",
             Self::Headless => "Headless browser",
             Self::MuteAudio => "Mute page sound",
+            Self::NativePicture => "Browser-drawn pages (graphics terminals)",
             Self::ProtectedVideo => "Protected video (DRM)",
             Self::DownloadDir => "Download directory",
             Self::ClearHistory => "Clear history",
@@ -326,6 +333,7 @@ impl SettingKey {
                 | Self::Sidebar
                 | Self::Headless
                 | Self::MuteAudio
+                | Self::NativePicture
                 | Self::ProtectedVideo
         )
     }

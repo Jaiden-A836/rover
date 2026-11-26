@@ -215,6 +215,20 @@ impl Graphics {
         }
     }
 
+    /// Kitty graphics without querying the terminal.
+    #[cfg(test)]
+    pub fn kitty() -> Self {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        Self {
+            picker: Some(picker),
+            label: "kitty",
+            protocols: HashMap::new(),
+            grids: HashMap::new(),
+            band: None,
+        }
+    }
+
     /// Ask the terminal which graphics protocol it implements.
     ///
     /// Call this after the alternate screen is active and before event polling.

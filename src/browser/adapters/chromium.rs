@@ -364,16 +364,17 @@ impl BrowserAdapter for ChromiumAdapter {
         target: &str,
         region: [f64; 4],
         max_width: u32,
+        quality: u8,
     ) -> Result<Vec<u8>, RoverError> {
         let [x, y, width, height] = region;
-        let scale = (f64::from(max_width) / width.max(1.0)).min(1.0);
+        let scale = (f64::from(max_width) / width.max(1.0)).clamp(0.1, 4.0);
         let result = self
             .page_mut(target)?
             .call(
                 "Page.captureScreenshot",
                 json!({
                     "format": "jpeg",
-                    "quality": 70,
+                    "quality": quality,
                     "captureBeyondViewport": true,
                     "clip": { "x": x, "y": y, "width": width, "height": height, "scale": scale },
                 }),

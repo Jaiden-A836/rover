@@ -126,17 +126,19 @@ pub trait BrowserAdapter: Send {
         Err(RoverError::Unsupported("playing media"))
     }
 
-    /// Picture of a region of the page, as JPEG bytes, no wider than `max_width`.
+    /// Picture of a region of the page, as JPEG bytes, `max_width` pixels wide
+    /// where the browser can scale it. `quality` is 1 to 100.
     ///
-    /// The region is in page pixels. Used for video the page does not let
-    /// script read.
+    /// The region is in page pixels. Used for pages shown as the browser draws
+    /// them, and for video the page does not let script read.
     async fn capture_region(
         &mut self,
         _target: &str,
         _region: [f64; 4],
         _max_width: u32,
+        _quality: u8,
     ) -> Result<Vec<u8>, RoverError> {
-        Err(RoverError::Unsupported("reading a video picture"))
+        Err(RoverError::Unsupported("capturing a picture"))
     }
 
     /// Scroll the browser window. The terminal view also scrolls locally.

@@ -276,6 +276,7 @@ impl BrowserAdapter for FirefoxAdapter {
         target: &str,
         region: [f64; 4],
         _max_width: u32,
+        quality: u8,
     ) -> Result<Vec<u8>, RoverError> {
         self.require_context(target)?;
         let [x, y, width, height] = region;
@@ -286,7 +287,7 @@ impl BrowserAdapter for FirefoxAdapter {
                 serde_json::json!({
                     "context": target,
                     "origin": "document",
-                    "format": { "type": "image/jpeg", "quality": 0.7 },
+                    "format": { "type": "image/jpeg", "quality": f64::from(quality) / 100.0 },
                     "clip": { "type": "box", "x": x, "y": y, "width": width, "height": height },
                 }),
                 std::time::Duration::from_secs(10),

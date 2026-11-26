@@ -8,6 +8,7 @@ Rover does not implement HTML, CSS, or JavaScript. It controls a browser you cho
 
 - Terminal interface with keyboard and mouse support.
 - Rover paints pages itself: backgrounds, borders, rounded corners, gradients, fonts, text, and images, then shows them with Kitty, iTerm2, or Sixel graphics. Terminals without those protocols get the page as text. `f2` switches between the two.
+- In a Kitty, iTerm2 or Sixel terminal, Rover shows the page as the browser itself draws it (a screenshot of the part near the view, refreshed only where the page changes). Every font, effect and image then matches the browser. The page layout is still read for links, hover, selection and video controls. Turn it off with the Settings entry "Browser-drawn pages" to have Rover paint the page instead. Half blocks and Safari (which cannot take pictures) always use Rover's painter, and Rover falls back to it by itself after three failed pictures in a row.
 - Type into page fields live: click a field, or select it and press `enter`, then type. Keys, Tab, Backspace, arrows, shortcuts and pasted text go to the page as real key events.
 - Play the page's video and audio: the browser decodes and plays the sound, and Rover shows the picture in the terminal about ten to fifteen times a second. `p` plays and pauses, the arrows seek, `m` and `v`/`V` change the sound.
 - Click links, buttons, and fields on the drawn page. `j`/`k` move between them, `enter` activates, and the wheel scrolls.

@@ -119,6 +119,15 @@ pub enum EngineCommand {
         /// Width of the picture to return, 0 for none.
         frame: u32,
     },
+    /// Take a picture of a part of the page as the browser draws it.
+    Capture {
+        /// Rover tab id.
+        tab: String,
+        /// The part, in page pixels: x, y, width, height.
+        region: [f64; 4],
+        /// Width of the picture in device pixels.
+        pixel_width: u32,
+    },
     /// Read the page layout for Rover's renderer.
     Scene {
         /// Rover tab id.
@@ -233,6 +242,15 @@ pub enum EngineEvent {
         image: Option<Arc<DynamicImage>>,
         /// The user asked for this, as opposed to a routine look.
         asked: bool,
+    },
+    /// A picture of part of the page.
+    Captured {
+        /// Rover tab id.
+        tab: String,
+        /// The part that was asked for.
+        region: [f64; 4],
+        /// The picture, or why there is none.
+        image: Result<Arc<DynamicImage>, String>,
     },
     /// The page layout for Rover's renderer.
     Scene {
@@ -600,7 +618,14 @@ async fn dispatch(
                         if let Some(region) = report.rect.filter(|r| r[2] >= 4.0 && r[3] >= 4.0) {
                             // The page does not let script read the picture:
                             // take it from the browser's own screen instead.
-                            let shot = adapter.capture_region(&target, region, frame).await;
+                            let shot = adapter
+                                .capture_region(
+                                    &target,
+                                    region,
+                                    frame.min(region[2].ceil() as u32),
+                                    70,
+                                )
+                                .await;
                             #[cfg(debug_assertions)]
                             if let Err(err) = &shot {
                                 crate::debug::log_line(&format!("video capture failed: {err}"));
@@ -632,6 +657,29 @@ async fn dispatch(
                 image,
                 asked: action != crate::playback::MediaAction::Poll,
             });
+        }
+        EngineCommand::Capture {
+            tab,
+            region,
+            pixel_width,
+        } => {
+            let target = target_of(tabs, &tab)?;
+            let bytes = adapter
+                .capture_region(&target, region, pixel_width, 90)
+                .await
+                .map_err(|err| err.to_string());
+            // Decoding a tall picture takes a while: keep it off this task.
+            let image = match bytes {
+                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                    image::load_from_memory(&bytes)
+                        .map(Arc::new)
+                        .map_err(|err| format!("the picture was not readable: {err}"))
+                })
+                .await
+                .unwrap_or_else(|_| Err("the picture could not be read".into())),
+                Err(message) => Err(message),
+            };
+            let _ = events.send(EngineEvent::Captured { tab, region, image });
         }
         EngineCommand::Scene {
             tab,

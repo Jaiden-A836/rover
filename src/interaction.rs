@@ -292,6 +292,8 @@ impl PageKey {
 pub enum InputEvent {
     /// A mouse click at a page point, in the same units as [`Interaction::ClickAt`].
     Click { x: i32, y: i32 },
+    /// The pointer resting on a page point, so hover styles and menus show.
+    Hover { x: i32, y: i32 },
     /// Put the keyboard focus in a marked element, caret at the end.
     Focus { element_id: String },
     /// Take the keyboard focus out of whatever has it.
@@ -319,7 +321,7 @@ impl InputEvent {
         match self {
             Self::Click { .. } | Self::Focus { .. } | Self::Blur | Self::SelectStep(_) => true,
             Self::Key(key) => matches!(key.key, Key::Enter | Key::Tab | Key::Escape),
-            Self::Text(_) => false,
+            Self::Text(_) | Self::Hover { .. } => false,
         }
     }
 }

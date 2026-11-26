@@ -284,6 +284,14 @@ pub struct App {
     pub typing: bool,
     /// When typed input should next be redrawn from the page.
     typing_due: Option<Instant>,
+    /// Where the pointer last rested on the page, as a terminal cell.
+    hover_cell: Option<(u16, u16)>,
+    /// A page point waiting to be sent once the last send is old enough.
+    hover_pending: Option<(i32, i32)>,
+    /// When the pointer was last sent to the page.
+    hover_sent: Option<Instant>,
+    /// When to read the page again so hover styles show.
+    hover_refresh: Option<Instant>,
     /// Stats box and counters, present only in debug builds.
     #[cfg(debug_assertions)]
     pub debug: crate::debug::Debug,
@@ -422,6 +430,10 @@ impl App {
             scene_churn: 0,
             typing: false,
             typing_due: None,
+            hover_cell: None,
+            hover_pending: None,
+            hover_sent: None,
+            hover_refresh: None,
             #[cfg(debug_assertions)]
             debug: crate::debug::Debug::new(),
             page_editable: true,
@@ -659,7 +671,10 @@ impl App {
             self.set_window_title();
             let loading = self.is_loading();
             self.poll_media();
-            let wait = if self.typing_due.is_some() {
+            let wait = if self.typing_due.is_some()
+                || self.hover_pending.is_some()
+                || self.hover_refresh.is_some()
+            {
                 Duration::from_millis(40)
             } else if self.playback.polling {
                 self.playback.gap()
@@ -733,6 +748,7 @@ impl App {
                 Wake::Tick => {
                     self.tick = self.tick.wrapping_add(1);
                     self.redraw_typed();
+                    self.refresh_hover();
                     if loading {
                         self.refresh_scene();
                     } else {
@@ -783,11 +799,13 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(_) => self.begin_press(position),
             MouseEventKind::Drag(_) => self.drag_press(position),
+            MouseEventKind::Moved => self.page_hover(position),
             MouseEventKind::Up(_)
             | MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
             | MouseEventKind::ScrollRight => {
+                self.hover_cell = None;
                 let dragged = self.finish_press(mouse.kind);
                 if dragged {
                     return;
@@ -797,8 +815,67 @@ impl App {
                     self.apply(action);
                 }
             }
-            _ => {}
         }
+    }
+
+    /// Tell the page where the pointer rests so hover styles and menus show.
+    fn page_hover(&mut self, position: Position) {
+        if !matches!(self.mode, Mode::Browse) || self.lightbox.is_some() || !self.live_input() {
+            return;
+        }
+        let Some(geom) = self.page_geom else {
+            return;
+        };
+        if !geom.area.contains(position) {
+            self.hover_cell = None;
+            self.hover_pending = None;
+            return;
+        }
+        let cell = (position.x, position.y);
+        if self.hover_cell == Some(cell) {
+            return;
+        }
+        self.hover_cell = Some(cell);
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        let fx = (f32::from(position.x - geom.area.x) + 0.5) / f32::from(geom.area.width.max(1))
+            * geom.vw;
+        let fy = tab.view_y
+            + (f32::from(position.y - geom.area.y) + 0.5) / f32::from(geom.area.height.max(1))
+                * geom.vh;
+        self.hover_pending = Some((fx.round() as i32, fy.round() as i32));
+        self.flush_hover();
+    }
+
+    /// Send the waiting pointer position, at most about every 60 ms.
+    fn flush_hover(&mut self) {
+        let Some((x, y)) = self.hover_pending else {
+            return;
+        };
+        if self
+            .hover_sent
+            .is_some_and(|sent| sent.elapsed() < Duration::from_millis(60))
+        {
+            return;
+        }
+        self.hover_pending = None;
+        self.hover_sent = Some(Instant::now());
+        self.hover_refresh = Some(Instant::now());
+        self.send_input(InputEvent::Hover { x, y });
+    }
+
+    /// Read the page again shortly after the pointer moved onto something.
+    fn refresh_hover(&mut self) {
+        self.flush_hover();
+        let Some(at) = self.hover_refresh else {
+            return;
+        };
+        if at.elapsed() < Duration::from_millis(150) || self.scene_busy {
+            return;
+        }
+        self.hover_refresh = None;
+        self.refresh_typed();
     }
 
     fn begin_press(&mut self, position: Position) {

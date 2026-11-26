@@ -49,6 +49,17 @@ pub fn cdp_click_events(x: f64, y: f64) -> Vec<Value> {
     ]
 }
 
+/// Move the pointer to a point through the DevTools protocol.
+pub async fn cdp_hover(page: &WsClient, x: f64, y: f64) -> Result<(), RoverError> {
+    page.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0 }),
+        CALL_LIMIT,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Send a key press through the DevTools protocol.
 pub async fn cdp_press(page: &WsClient, key: &PageKey) -> Result<(), RoverError> {
     for event in cdp_key_events(key) {
@@ -160,6 +171,33 @@ pub async fn bidi_click(
                         { "type": "pointerMove", "x": x.round() as i64, "y": y.round() as i64, "origin": "viewport" },
                         { "type": "pointerDown", "button": 0 },
                         { "type": "pointerUp", "button": 0 },
+                    ],
+                }],
+            }),
+            CALL_LIMIT,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Move the pointer to a point in a browsing context.
+pub async fn bidi_hover(
+    client: &WsClient,
+    context: &str,
+    x: f64,
+    y: f64,
+) -> Result<(), RoverError> {
+    client
+        .call(
+            "input.performActions",
+            json!({
+                "context": context,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "rover-mouse",
+                    "parameters": { "pointerType": "mouse" },
+                    "actions": [
+                        { "type": "pointerMove", "x": x.round() as i64, "y": y.round() as i64, "origin": "viewport" },
                     ],
                 }],
             }),

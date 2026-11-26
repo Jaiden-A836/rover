@@ -10,7 +10,7 @@ use crate::browser::adapter::BrowserAdapter;
 use crate::browser::capabilities::Capabilities;
 use crate::browser::process::{ManagedProcess, free_loopback_port, wait_for_port};
 use crate::browser::protocols::input;
-use crate::browser::protocols::webdriver::{Session, click_source, key_source};
+use crate::browser::protocols::webdriver::{Session, click_source, hover_source, key_source};
 use crate::browser::types::{BrowserRecord, ConnectionInfo, LaunchRequest, PageState, TabInfo};
 use crate::content::PageContent;
 use crate::content::extract::{
@@ -426,6 +426,12 @@ impl BrowserAdapter for SafariAdapter {
                 let (px, py) = parse_viewport_point(&point)
                     .ok_or_else(|| RoverError::Protocol("the page point was unreadable".into()))?;
                 session.perform(vec![click_source(px, py)]).await?;
+            }
+            InputEvent::Hover { x, y } => {
+                let point = session.evaluate(&viewport_point_script(*x, *y)).await?;
+                if let Some((px, py)) = parse_viewport_point(&point) {
+                    session.perform(vec![hover_source(px, py)]).await?;
+                }
             }
             InputEvent::Focus { element_id } => {
                 session.evaluate(&focus_element_script(element_id)?).await?;

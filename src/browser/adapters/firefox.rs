@@ -365,6 +365,12 @@ impl BrowserAdapter for FirefoxAdapter {
                     .ok_or_else(|| RoverError::Protocol("the page point was unreadable".into()))?;
                 input::bidi_click(client, target, px, py).await?;
             }
+            InputEvent::Hover { x, y } => {
+                let point = bidi::evaluate(client, target, &viewport_point_script(*x, *y)).await?;
+                if let Some((px, py)) = parse_viewport_point(&point) {
+                    input::bidi_hover(client, target, px, py).await?;
+                }
+            }
             InputEvent::Focus { element_id } => {
                 bidi::evaluate(client, target, &focus_element_script(element_id)?).await?;
             }

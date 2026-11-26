@@ -449,6 +449,12 @@ impl BrowserAdapter for ChromiumAdapter {
                 input::cdp_click(page, px, py).await?;
                 cdp::wait_for_navigation(page).await;
             }
+            InputEvent::Hover { x, y } => {
+                let point = cdp::evaluate(page, &viewport_point_script(*x, *y)).await?;
+                if let Some((px, py)) = parse_viewport_point(&point) {
+                    input::cdp_hover(page, px, py).await?;
+                }
+            }
             InputEvent::Focus { element_id } => {
                 cdp::evaluate(page, &focus_element_script(element_id)?).await?;
             }

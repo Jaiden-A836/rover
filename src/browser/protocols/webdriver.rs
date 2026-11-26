@@ -230,6 +230,19 @@ pub fn click_source(x: f64, y: f64) -> Value {
     })
 }
 
+/// Pointer actions that only move the mouse to a point in the window.
+pub fn hover_source(x: f64, y: f64) -> Value {
+    let (x, y) = (x.round() as i64, y.round() as i64);
+    json!({
+        "type": "pointer",
+        "id": "rover-mouse",
+        "parameters": { "pointerType": "mouse" },
+        "actions": [
+            { "type": "pointerMove", "duration": 0, "x": x, "y": y, "origin": "viewport" },
+        ],
+    })
+}
+
 /// Read a driver reply: the `value` on success, a readable error otherwise.
 pub fn reply_value(status: u16, text: &str) -> Result<Value, RoverError> {
     let parsed: Value = serde_json::from_str(text).map_err(|_| {

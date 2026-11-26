@@ -285,6 +285,12 @@ pub struct App {
     /// When the page layout was last read, and how many reads in a row changed it.
     scene_at: Instant,
     scene_churn: u32,
+    /// Probes in a row that found the page unchanged.
+    probe_still: u32,
+    /// Earliest time of the next probe.
+    probe_next: Instant,
+    /// When the page was first seen changed and not yet read again.
+    dirty_since: Option<Instant>,
     /// Keys go to the focused page element instead of Rover.
     pub typing: bool,
     /// When typed input should next be redrawn from the page.
@@ -437,6 +443,9 @@ impl App {
             playback: Playback::default(),
             scene_at: Instant::now(),
             scene_churn: 0,
+            probe_still: 0,
+            probe_next: Instant::now(),
+            dirty_since: None,
             typing: false,
             typing_due: None,
             hover_cell: None,
@@ -688,7 +697,12 @@ impl App {
                 Duration::from_millis(40)
             } else if self.playback.polling {
                 self.playback.gap()
-            } else if matches!(self.mode, Mode::Prompt(_)) || loading || self.rendered_active() {
+            } else if self.rendered_active() && !loading {
+                // Wake for the next page-change check, not a fixed half second.
+                self.probe_next
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(20), Duration::from_millis(500))
+            } else if matches!(self.mode, Mode::Prompt(_)) || loading {
                 Duration::from_millis(500)
             } else {
                 Duration::from_secs(2)
@@ -761,7 +775,7 @@ impl App {
                     self.refresh_hover();
                     if loading {
                         self.refresh_scene();
-                    } else {
+                    } else if Instant::now() >= self.probe_next {
                         self.probe_page();
                     }
                     if self.connected && (!loading || self.tick % 16 == 0) {
@@ -1027,7 +1041,14 @@ impl App {
             }
             Action::ShiftTabs(delta) => self.cycle_tab(delta),
             Action::Move(delta) => self.move_selection(delta),
-            Action::ScrollLines(delta) => self.scroll_lines(delta),
+            Action::ScrollLines(delta) => {
+                self.probe_still = 0;
+                self.scroll_lines(delta);
+            }
+            Action::ScrollScreen(sign) => {
+                self.probe_still = 0;
+                self.scroll_screen(sign);
+            }
             Action::Top => self.jump(true),
             Action::Bottom => self.jump(false),
             Action::Activate { new_tab } => self.activate_selection(new_tab),
@@ -1816,6 +1837,17 @@ impl App {
         };
         let max = (len - height as i32).max(0);
         tab.scroll = (tab.scroll as i32 + delta).clamp(0, max) as u16;
+    }
+
+    /// Move by almost a screen, keeping a few rows in view for context.
+    fn scroll_screen(&mut self, sign: i32) {
+        if self.rendered_active() {
+            let vh = self.page_geom.map_or(600.0, |geom| geom.vh);
+            self.scroll_page(sign as f32 * vh * 0.875);
+            return;
+        }
+        let rows = (i32::from(self.content_height.max(1)) - 2).max(1);
+        self.scroll_lines(sign * rows);
     }
 
     fn set_scroll(&mut self, scroll: i32) {
@@ -3234,9 +3266,31 @@ impl App {
         let Some(scene) = &tab.scene else {
             return;
         };
-        // Wait for the page to settle, and read less often while it keeps changing.
-        let gap = Duration::from_millis(1000 * (1 + u64::from(self.scene_churn.min(3))));
-        if scene.rev != rev && quiet >= 300 && self.scene_at.elapsed() >= gap {
+        let changed = scene.rev != rev;
+        // Check again soon after a change, and less often while the page is still.
+        self.probe_still = if changed {
+            0
+        } else {
+            self.probe_still.saturating_add(1)
+        };
+        let wait = [60, 60, 120, 250, 500][(self.probe_still as usize).min(4)];
+        self.probe_next = Instant::now() + Duration::from_millis(wait);
+        if !changed {
+            self.dirty_since = None;
+            return;
+        }
+        // Read a short moment after the last change. A page that never goes
+        // quiet is still read after a bounded wait, so it cannot starve.
+        let since = *self.dirty_since.get_or_insert_with(Instant::now);
+        let settled = quiet >= 120 || since.elapsed() >= Duration::from_millis(500);
+        // Pages that keep changing are read a little less often.
+        let churn = if self.scene_at.elapsed() > Duration::from_secs(5) {
+            0
+        } else {
+            u64::from(self.scene_churn.min(3))
+        };
+        let gap = Duration::from_millis(150 * (1 + churn));
+        if settled && self.scene_at.elapsed() >= gap {
             self.refresh_scene();
         }
     }
@@ -3292,6 +3346,8 @@ impl App {
     fn install_scene_parts(&mut self, id: String, scene: Scene) {
         self.scene_busy = false;
         self.scene_at = Instant::now();
+        self.dirty_since = None;
+        self.probe_still = 0;
         let plan = self.fonts.plan(&scene);
         if !plan.sheets.is_empty() || !plan.fonts.is_empty() {
             self.send(EngineCommand::FetchFonts {

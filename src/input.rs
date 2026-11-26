@@ -57,6 +57,8 @@ pub enum Action {
     Move(i32),
     /// Scroll the document.
     ScrollLines(i32),
+    /// Almost one screen: 1 down, -1 up.
+    ScrollScreen(i32),
     /// Jump to the top.
     Top,
     /// Jump to the bottom.
@@ -426,8 +428,11 @@ fn browse_key(app: &App, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> O
         KeyCode::Char('r') if !app.connected => Some(Action::Reconnect),
         KeyCode::Char('j') | KeyCode::Down => Some(Action::Move(1)),
         KeyCode::Char('k') | KeyCode::Up => Some(Action::Move(-1)),
-        KeyCode::PageDown | KeyCode::Char(' ') => Some(Action::ScrollLines(8)),
-        KeyCode::PageUp => Some(Action::ScrollLines(-8)),
+        KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Some(Action::ScrollScreen(-1))
+        }
+        KeyCode::PageDown | KeyCode::Char(' ') => Some(Action::ScrollScreen(1)),
+        KeyCode::PageUp => Some(Action::ScrollScreen(-1)),
         KeyCode::Char('g') => Some(Action::Top),
         KeyCode::Char('G') => Some(Action::Bottom),
         KeyCode::Char('x') if !matches!(app.sidebar, Sidebar::Hidden) => {

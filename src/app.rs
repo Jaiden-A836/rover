@@ -2969,6 +2969,18 @@ impl App {
         else {
             return;
         };
+        if self.live_input()
+            && matches!(hit.k, InteractiveKind::Button | InteractiveKind::Media)
+            && !new_tab
+        {
+            let r = hit.rect;
+            self.real_click(
+                r.x + r.w / 2.0,
+                r.y + r.h / 2.0,
+                hit.k == InteractiveKind::Media,
+            );
+            return;
+        }
         self.activate_kind(hit.k, hit.id, hit.href, new_tab);
     }
 
@@ -3013,10 +3025,7 @@ impl App {
                     return;
                 }
             }
-            self.interact(Interaction::ClickAt {
-                x: fx.round() as i32,
-                y: fy.round() as i32,
-            });
+            self.real_click(fx, fy, false);
             return;
         };
         tab.selected = index;
@@ -3038,7 +3047,35 @@ impl App {
             });
             return;
         }
+        if self.live_input()
+            && matches!(hit.k, InteractiveKind::Button | InteractiveKind::Media)
+            && !new_tab
+        {
+            self.real_click(fx, fy, hit.k == InteractiveKind::Media);
+            return;
+        }
         self.activate_kind(hit.k, hit.id, hit.href, new_tab);
+    }
+
+    /// Press and release the real mouse at a page point, so the page sees a
+    /// trusted click with user activation. A player is polled afterwards so
+    /// Rover follows playback the click started.
+    fn real_click(&mut self, x: f32, y: f32, media: bool) {
+        if !self.live_input() {
+            self.interact(Interaction::ClickAt {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            });
+            return;
+        }
+        self.send_input(InputEvent::Click {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        });
+        if media {
+            self.media_command(None, crate::playback::MediaAction::Poll);
+        }
+        self.refresh_scene();
     }
 
     fn set_zoom(&mut self, index: usize) {

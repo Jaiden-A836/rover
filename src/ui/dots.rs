@@ -514,6 +514,27 @@ pub fn overlay_text(buffer: &mut Buffer, area: Rect, scene: &Scene, view_y: f32,
         .iter()
         .filter(|item| visible(&item.rect()))
         .collect();
+    // Only opaque boxes and pictures can hide a run, so a run checks those
+    // that cross its own row instead of every item after it. Each row keeps
+    // them in paint order.
+    let mut covers: Vec<Vec<(usize, &Item)>> = vec![Vec::new(); usize::from(area.height)];
+    let last_row = f32::from(area.height) - 1.0;
+    for (at, item) in items.iter().enumerate() {
+        let rect = match item {
+            Item::Box {
+                rect, bg: Some(bg), ..
+            } if bg[3] >= 240 => rect,
+            Item::Image { rect, .. } => rect,
+            _ => continue,
+        };
+        let from = ((rect.y - view_y) / ch).floor().clamp(0.0, last_row) as usize;
+        let to = ((rect.y + rect.h - view_y) / ch)
+            .floor()
+            .clamp(0.0, last_row) as usize;
+        for row in &mut covers[from..=to.max(from)] {
+            row.push((at, *item));
+        }
+    }
     // (row, first column, run), in reading order so a run never lands on the
     // letters of the run before it.
     let mut runs: Vec<(u16, u16, &Item)> = Vec::new();
@@ -528,8 +549,14 @@ pub fn overlay_text(buffer: &mut Buffer, area: Rect, scene: &Scene, view_y: f32,
         if clip.is_some_and(|clip| !clip.contains(cx, cy)) {
             continue;
         }
+        let row = ((cy - view_y) / ch).floor();
+        if row < 0.0 || row >= f32::from(area.height) {
+            continue;
+        }
         // Something painted later and opaque over the run hides it.
-        let hidden = items[index + 1..].iter().any(|later| match later {
+        let on_row = &covers[row as usize];
+        let later = on_row.partition_point(|(at, _)| *at <= index);
+        let hidden = on_row[later..].iter().any(|(_, cover)| match cover {
             Item::Box {
                 rect,
                 bg: Some(bg),
@@ -543,8 +570,7 @@ pub fn overlay_text(buffer: &mut Buffer, area: Rect, scene: &Scene, view_y: f32,
             Item::Image { rect, .. } => rect.contains(cx, cy),
             _ => false,
         });
-        let row = ((cy - view_y) / ch).floor();
-        if hidden || row < 0.0 || row >= f32::from(area.height) {
+        if hidden {
             continue;
         }
         runs.push((row as u16, (rect.x / cw).round().max(0.0) as u16, item));
@@ -797,6 +823,64 @@ fn glyph(pixels: &RgbImage, fine: &RgbImage, x: u32, y: u32) -> Glyph {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    fn text_scene(texts: usize, boxes: usize) -> Scene {
+        let mut items = Vec::new();
+        for i in 0..texts {
+            let y = (i % 60) as f32 * 16.0;
+            items.push(format!(
+                r#"{{"t":"text","x":{},"y":{y},"w":60,"h":16,"s":"word{i}","fs":14,"c":[0,0,0,255]}}"#,
+                (i / 60 % 10) as f32 * 80.0
+            ));
+        }
+        for i in 0..boxes {
+            let y = (i % 60) as f32 * 16.0;
+            items.push(format!(
+                r#"{{"t":"box","x":{},"y":{y},"w":4,"h":16,"bg":[255,255,255,255]}}"#,
+                900 + i % 40
+            ));
+        }
+        let json = format!(
+            r#"{{"width":1000,"height":1000,"items":[{}]}}"#,
+            items.join(",")
+        );
+        serde_json::from_str(&json).expect("scene json")
+    }
+
+    #[test]
+    fn a_later_opaque_box_hides_text_and_an_earlier_one_does_not() {
+        let mut scene = text_scene(0, 0);
+        scene.items = serde_json::from_str(
+            r#"[{"t":"box","x":0,"y":0,"w":200,"h":16,"bg":[255,255,255,255]},
+                {"t":"text","x":0,"y":0,"w":60,"h":16,"s":"seen","fs":14,"c":[0,0,0,255]},
+                {"t":"text","x":0,"y":16,"w":60,"h":16,"s":"gone","fs":14,"c":[0,0,0,255]},
+                {"t":"box","x":0,"y":16,"w":200,"h":16,"bg":[255,255,255,255]}]"#,
+        )
+        .expect("items");
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buffer = Buffer::empty(area);
+        overlay_text(&mut buffer, area, &scene, 0.0, 1000.0, 64.0);
+        let row = |y: u16| -> String {
+            (0..40)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        };
+        assert!(row(0).contains("seen"), "{}", row(0));
+        assert!(!row(1).contains("gone"), "{}", row(1));
+    }
+
+    #[test]
+    fn text_overlay_stays_fast_on_a_big_page() {
+        let scene = text_scene(3000, 3000);
+        let area = Rect::new(0, 0, 140, 60);
+        let mut buffer = Buffer::empty(area);
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            overlay_text(&mut buffer, area, &scene, 0.0, 1000.0, 960.0);
+        }
+        let each = started.elapsed() / 5;
+        assert!(each < std::time::Duration::from_millis(20), "{each:?}");
+    }
+
     #[test]
     fn an_exact_band_keeps_flat_colour_and_edges() {
         // 2 cells wide, 1 tall at 8x16 px: left half dark, right half light.

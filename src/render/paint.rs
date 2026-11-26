@@ -255,6 +255,13 @@ pub fn patch_band_cols(
                     live.rect.w * k,
                     live.rect.h * k,
                 ),
+                (
+                    (live.visible.x - left) * k,
+                    (live.visible.y - strip_top) * k,
+                    live.visible.w * k,
+                    live.visible.h * k,
+                ),
+                live.radius * k,
             );
             if scene.items[at + 1..]
                 .iter()
@@ -271,13 +278,9 @@ pub fn patch_band_cols(
             }
         }
     };
+    let strip_pixels = strip.image.to_rgba8();
     let mut pixels = band.image.to_rgba8();
-    image::imageops::replace(
-        &mut pixels,
-        &strip.image.to_rgba8(),
-        i64::from(x0),
-        i64::from(first),
-    );
+    image::imageops::replace(&mut pixels, &strip_pixels, i64::from(x0), i64::from(first));
     Ok(Band {
         top: band.top,
         height: band.height,
@@ -293,6 +296,10 @@ const LIVE_PREFIX: &str = "rover-video:";
 struct LiveFrame {
     index: usize,
     rect: Rect,
+    /// The part of `rect` an ancestor lets show.
+    visible: Rect,
+    /// Corner radius of `rect` in CSS pixels.
+    radius: f32,
     frame: Arc<DynamicImage>,
     /// Where the picture sits: x, y, width, height in CSS pixels.
     place: (f32, f32, f32, f32),
@@ -317,6 +324,8 @@ fn live_frame(
             rep,
             tint,
             fx,
+            r,
+            clip,
             ..
         } = item
         else {
@@ -338,11 +347,27 @@ fn live_frame(
             && rect.x + rect.w <= left + width
             && rect.y >= top
             && rect.y + rect.h <= top + height;
-        if plain && inside && rect.w >= 1.0 && rect.h >= 1.0 {
+        let visible = match clip {
+            Some(clip) => {
+                let (x0, y0) = (rect.x.max(clip.x), rect.y.max(clip.y));
+                let x1 = (rect.x + rect.w).min(clip.x + clip.w);
+                let y1 = (rect.y + rect.h).min(clip.y + clip.h);
+                Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                }
+            }
+            None => *rect,
+        };
+        if plain && inside && rect.w >= 1.0 && rect.h >= 1.0 && visible.w > 0.0 && visible.h > 0.0 {
             let size = (frame.width() as f32, frame.height() as f32);
             return Some(LiveFrame {
                 index,
                 rect: *rect,
+                visible,
+                radius: *r,
                 frame: frame.clone(),
                 place: image_frame(*rect, size, fit, *pos, *sz),
             });
@@ -352,12 +377,15 @@ fn live_frame(
 }
 
 /// Scale `frame` into `place` on `canvas` (x, y, width, height in pixels) and
-/// cut it off at `bounds`, the picture's box in the same pixels.
+/// cut it off at `visible`, the part of `bounds` (the picture's box in the
+/// same pixels) that shows. Corners of the box are rounded by `radius`.
 fn blit_frame(
     canvas: &mut RgbaImage,
     frame: &DynamicImage,
     place: (f32, f32, f32, f32),
     bounds: (f32, f32, f32, f32),
+    visible: (f32, f32, f32, f32),
+    radius: f32,
 ) {
     let dw = place.2.round().max(1.0) as u32;
     let dh = place.3.round().max(1.0) as u32;
@@ -368,14 +396,14 @@ fn blit_frame(
         image::imageops::FilterType::Triangle,
     );
     let (px, py) = (place.0.round() as i64, place.1.round() as i64);
-    let x0 = px.max(bounds.0.round() as i64);
-    let y0 = py.max(bounds.1.round() as i64);
-    let x1 = (px + i64::from(dw)).min((bounds.0 + bounds.2).round() as i64);
-    let y1 = (py + i64::from(dh)).min((bounds.1 + bounds.3).round() as i64);
+    let x0 = px.max(visible.0.round() as i64);
+    let y0 = py.max(visible.1.round() as i64);
+    let x1 = (px + i64::from(dw)).min((visible.0 + visible.2).round() as i64);
+    let y1 = (py + i64::from(dh)).min((visible.1 + visible.3).round() as i64);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let part = image::imageops::crop_imm(
+    let mut part = image::imageops::crop_imm(
         &scaled,
         (x0 - px) as u32,
         (y0 - py) as u32,
@@ -383,7 +411,35 @@ fn blit_frame(
         (y1 - y0) as u32,
     )
     .to_image();
+    round_corners(&mut part, (x0, y0), bounds, radius);
     image::imageops::overlay(canvas, &part, x0, y0);
+}
+
+/// Fade the pixels of `part` (whose corner sits at `origin` on the canvas)
+/// that fall outside the rounded corners of `bounds`.
+fn round_corners(
+    part: &mut RgbaImage,
+    origin: (i64, i64),
+    bounds: (f32, f32, f32, f32),
+    radius: f32,
+) {
+    let r = radius.min(bounds.2 / 2.0).min(bounds.3 / 2.0);
+    if r < 0.5 {
+        return;
+    }
+    let (left, top) = (bounds.0, bounds.1);
+    let (right, bottom) = (bounds.0 + bounds.2, bounds.1 + bounds.3);
+    for (x, y, pixel) in part.enumerate_pixels_mut() {
+        let cx = (origin.0 + i64::from(x)) as f32 + 0.5;
+        let cy = (origin.1 + i64::from(y)) as f32 + 0.5;
+        let nx = cx.clamp(left + r, right - r);
+        let ny = cy.clamp(top + r, bottom - r);
+        let distance = ((cx - nx).powi(2) + (cy - ny).powi(2)).sqrt();
+        if distance > r - 0.5 {
+            let cover = (r + 0.5 - distance).clamp(0.0, 1.0);
+            pixel[3] = (f32::from(pixel[3]) * cover).round() as u8;
+        }
+    }
 }
 
 fn build_svg(
@@ -1630,6 +1686,44 @@ mod tests {
         assert!(inside[2] > 240 && inside[0] < 15, "{inside:?}");
         assert_eq!(pixels.get_pixel(10, 10).0, [255, 255, 255, 255]);
         assert_eq!(pixels.get_pixel(290, 180).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_playing_video_keeps_its_rounded_corners_and_ancestor_clip() {
+        let json = r#"{"width":200,"height":200,"bg":[255,255,255,255],"items":[
+          {"t":"img","x":40,"y":60,"w":100,"h":60,"r":20,"src":"rover-video:v","fit":"fill"},
+          {"t":"img","x":40,"y":130,"w":100,"h":40,"src":"rover-video:v","fit":"fill",
+           "clip":{"x":40,"y":130,"w":50,"h":40}}]}"#;
+        let scene = Arc::new(Scene::parse(json).unwrap());
+        let mut images = HashMap::new();
+        images.insert("rover-video:v".to_string(), solid(16, 16, [0, 0, 255, 255]));
+        let request = BandRequest {
+            scene: scene.clone(),
+            images: images.clone(),
+            top: 0.0,
+            height: 200.0,
+            scale: 2.0,
+            fonts: None,
+        };
+        let band = paint_band(&request).unwrap();
+        let patched = patch_band_cols(
+            &band,
+            &scene,
+            images,
+            (60.0, 170.0),
+            Some((40.0, 140.0)),
+            None,
+        )
+        .unwrap();
+        let pixels = patched.image.to_rgba8();
+        // Corner of the rounded box shows the page, the middle shows the video.
+        assert_eq!(pixels.get_pixel(82, 122).0, [255, 255, 255, 255]);
+        let middle = pixels.get_pixel(180, 180).0;
+        assert!(middle[2] > 240 && middle[0] < 15, "{middle:?}");
+        // The clipped picture stops at its ancestor's edge.
+        let kept = pixels.get_pixel(120, 300).0;
+        assert!(kept[2] > 240 && kept[0] < 15, "{kept:?}");
+        assert_eq!(pixels.get_pixel(240, 300).0, [255, 255, 255, 255]);
     }
 
     #[test]

@@ -159,6 +159,12 @@ pub enum Action {
     Backspace,
     /// Move the prompt cursor.
     MoveCursor(i32),
+    /// Delete the character under the cursor.
+    DeleteForward,
+    /// Delete the word before the cursor.
+    DeleteWord,
+    /// Move the prompt cursor a word left (negative) or right.
+    MoveWord(i32),
     /// Clear the prompt.
     ClearLine,
     /// Move the prompt cursor to a character index.
@@ -311,6 +317,7 @@ pub fn page_key(key: KeyEvent) -> Option<PageKey> {
 }
 
 fn prompt_key(key: KeyEvent, ctrl: bool) -> Option<Action> {
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     let modified = key
         .modifiers
         .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
@@ -319,11 +326,20 @@ fn prompt_key(key: KeyEvent, ctrl: bool) -> Option<Action> {
         KeyCode::Enter if ctrl => Some(Action::SubmitForm),
         KeyCode::Enter => Some(Action::Submit),
         KeyCode::Esc => Some(Action::Cancel),
+        KeyCode::Backspace if ctrl || alt => Some(Action::DeleteWord),
         KeyCode::Backspace => Some(Action::Backspace),
+        KeyCode::Delete => Some(Action::DeleteForward),
+        KeyCode::Left if ctrl || alt => Some(Action::MoveWord(-1)),
+        KeyCode::Right if ctrl || alt => Some(Action::MoveWord(1)),
         KeyCode::Left => Some(Action::MoveCursor(-1)),
         KeyCode::Right => Some(Action::MoveCursor(1)),
         KeyCode::Home => Some(Action::MoveCursor(-10_000)),
         KeyCode::End => Some(Action::MoveCursor(10_000)),
+        KeyCode::Char('a') if ctrl => Some(Action::MoveCursor(-10_000)),
+        KeyCode::Char('e') if ctrl => Some(Action::MoveCursor(10_000)),
+        KeyCode::Char('w') if ctrl => Some(Action::DeleteWord),
+        KeyCode::Char('b') if alt => Some(Action::MoveWord(-1)),
+        KeyCode::Char('f') if alt => Some(Action::MoveWord(1)),
         KeyCode::Char('u') if ctrl => Some(Action::ClearLine),
         KeyCode::Char(ch) if !ctrl && !modified => Some(Action::Insert(ch)),
         _ => None,
@@ -697,6 +713,44 @@ mod tests {
             mouse_action(&hits, middle),
             Some(Action::ActivateId { new_tab: true, .. })
         ));
+    }
+
+    #[test]
+    fn prompt_editing_keys_map_to_actions() {
+        let press = |code, modifiers| {
+            prompt_key(
+                KeyEvent::new(code, modifiers),
+                modifiers.contains(KeyModifiers::CONTROL),
+            )
+        };
+        assert_eq!(
+            press(KeyCode::Delete, KeyModifiers::NONE),
+            Some(Action::DeleteForward)
+        );
+        assert_eq!(
+            press(KeyCode::Left, KeyModifiers::CONTROL),
+            Some(Action::MoveWord(-1))
+        );
+        assert_eq!(
+            press(KeyCode::Right, KeyModifiers::ALT),
+            Some(Action::MoveWord(1))
+        );
+        assert_eq!(
+            press(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            Some(Action::DeleteWord)
+        );
+        assert_eq!(
+            press(KeyCode::Backspace, KeyModifiers::ALT),
+            Some(Action::DeleteWord)
+        );
+        assert_eq!(
+            press(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            Some(Action::MoveCursor(-10_000))
+        );
+        assert_eq!(
+            press(KeyCode::Char('é'), KeyModifiers::NONE),
+            Some(Action::Insert('é'))
+        );
     }
 
     #[test]

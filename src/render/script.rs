@@ -623,7 +623,7 @@ pub fn scene_script() -> &'static str {
             } catch (e) {}
           }
           if (vsrc) push({ t: "img", x: rect.x, y: rect.y, w: rect.w, h: rect.h, id: ensureId(el), src: vsrc,
-                           fit: cs.objectFit === "cover" ? "cover" : (cs.objectFit === "fill" ? "fill" : "contain"), pos: position2(cs.objectPosition), o: eo }, ez, clip);
+                           fit: cs.objectFit === "cover" ? "cover" : (cs.objectFit === "fill" ? "fill" : "contain"), pos: position2(cs.objectPosition), r: radius, o: eo }, ez, clip);
         } else if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
           control(el, cs, rect, eo, ez, clip);
         }

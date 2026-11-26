@@ -1115,6 +1115,9 @@ impl App {
             Action::Insert(ch) => self.insert_char(ch),
             Action::Backspace => self.backspace(),
             Action::MoveCursor(delta) => self.move_cursor(delta),
+            Action::DeleteForward => self.delete_forward(),
+            Action::DeleteWord => self.delete_word(),
+            Action::MoveWord(direction) => self.move_word(direction),
             Action::ClearLine => self.clear_prompt(),
             Action::PlaceCursor(cursor) => self.place_cursor(cursor),
             Action::SuggestMove(delta) => self.move_suggestion(delta),
@@ -2605,6 +2608,38 @@ impl App {
         let index = char_byte(prompt.buffer.as_str(), prompt.cursor);
         prompt.buffer.remove(index);
         prompt.suggestion = 0;
+    }
+
+    fn delete_forward(&mut self) {
+        let Mode::Prompt(prompt) = &mut self.mode else {
+            return;
+        };
+        if prompt.cursor >= prompt.buffer.chars().count() {
+            return;
+        }
+        let index = char_byte(prompt.buffer.as_str(), prompt.cursor);
+        prompt.buffer.remove(index);
+        prompt.suggestion = 0;
+    }
+
+    fn delete_word(&mut self) {
+        let Mode::Prompt(prompt) = &mut self.mode else {
+            return;
+        };
+        let to = word_edge(&prompt.buffer, prompt.cursor, -1);
+        let (from, end) = (
+            char_byte(&prompt.buffer, to),
+            char_byte(&prompt.buffer, prompt.cursor),
+        );
+        prompt.buffer.replace_range(from..end, "");
+        prompt.cursor = to;
+        prompt.suggestion = 0;
+    }
+
+    fn move_word(&mut self, direction: i32) {
+        if let Mode::Prompt(prompt) = &mut self.mode {
+            prompt.cursor = word_edge(&prompt.buffer, prompt.cursor, direction);
+        }
     }
 
     fn move_cursor(&mut self, delta: i32) {
@@ -4282,5 +4317,45 @@ mod tests {
             assert!(app.status.contains("no update page"), "{}", app.status);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+}
+
+/// The character index a word away from `cursor` in `text`: the start of the
+/// word before it, or the end of the word after it.
+fn word_edge(text: &str, cursor: usize, direction: i32) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let word = |c: &char| c.is_alphanumeric();
+    let mut at = cursor.min(chars.len());
+    if direction < 0 {
+        while at > 0 && !word(&chars[at - 1]) {
+            at -= 1;
+        }
+        while at > 0 && word(&chars[at - 1]) {
+            at -= 1;
+        }
+    } else {
+        while at < chars.len() && !word(&chars[at]) {
+            at += 1;
+        }
+        while at < chars.len() && word(&chars[at]) {
+            at += 1;
+        }
+    }
+    at
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::word_edge;
+
+    #[test]
+    fn words_are_skipped_whole() {
+        let text = "open rover.dev now";
+        assert_eq!(word_edge(text, 18, -1), 15);
+        assert_eq!(word_edge(text, 15, -1), 11);
+        assert_eq!(word_edge(text, 0, 1), 4);
+        assert_eq!(word_edge(text, 4, 1), 10);
+        assert_eq!(word_edge(text, 18, 1), 18);
+        assert_eq!(word_edge("héllo wörld", 11, -1), 6);
     }
 }

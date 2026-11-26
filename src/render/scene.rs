@@ -347,6 +347,9 @@ pub struct Scene {
     /// Page change counter when this scene was read.
     #[serde(default)]
     pub rev: u64,
+    /// Part of a long page the items cover, top and bottom in CSS pixels.
+    #[serde(default)]
+    pub win: Option<(f32, f32)>,
     /// `@font-face` rules the page script could read.
     #[serde(default)]
     pub fonts: Vec<FontRule>,

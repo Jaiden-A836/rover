@@ -127,6 +127,8 @@ pub enum EngineCommand {
         width: u32,
         /// Layout height in CSS pixels.
         height: u32,
+        /// Where Rover is looking, so a long page is read around the view.
+        view_y: f32,
     },
     /// Load images referenced by the current page.
     FetchImages {
@@ -631,10 +633,35 @@ async fn dispatch(
                 asked: action != crate::playback::MediaAction::Poll,
             });
         }
-        EngineCommand::Scene { tab, width, height } => {
+        EngineCommand::Scene {
+            tab,
+            width,
+            height,
+            view_y,
+        } => {
             let target = target_of(tabs, &tab)?;
+            let _ = adapter
+                .page_script(
+                    &target,
+                    &format!(
+                        "(function(){{var y={};if(Math.abs((window.scrollY||0)-y)>1)window.scrollTo(0,y);return \"1\";}})()",
+                        view_y.max(0.0).round()
+                    ),
+                    false,
+                )
+                .await;
+            #[cfg(debug_assertions)]
+            let began = std::time::Instant::now();
             let text = adapter.page_scene(&target, width, height).await?;
+            #[cfg(debug_assertions)]
+            let fetched = began.elapsed();
             let mut scene = crate::render::scene::Scene::parse(&text)?;
+            #[cfg(debug_assertions)]
+            crate::debug::log_line(&format!(
+                "scene fetch {fetched:?} parse {:?} bytes {}",
+                began.elapsed() - fetched,
+                text.len()
+            ));
             let mut loaded = std::collections::HashMap::new();
             for (index, src, _, _) in scene.frames().into_iter().take(4) {
                 let inner = adapter.frame_scene(&target, &src).await.ok().flatten();

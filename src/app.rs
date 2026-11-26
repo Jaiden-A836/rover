@@ -266,6 +266,9 @@ pub struct App {
     pub(crate) page_geom: Option<PageGeom>,
     /// A keyboard-selected region is outlined in the rendered page.
     pub(crate) ring: bool,
+    /// A link move that ran off the part of the page the scene covers: the
+    /// direction, and where to continue from once the next part is read.
+    edge_move: Option<(i32, f32)>,
     raster_tx: tokio::sync::mpsc::UnboundedSender<RasterDone>,
     raster_rx: tokio::sync::mpsc::UnboundedReceiver<RasterDone>,
     raster_busy: bool,
@@ -419,6 +422,7 @@ impl App {
             rendered: true,
             page_geom: None,
             ring: false,
+            edge_move: None,
             raster_tx,
             raster_rx,
             raster_busy: false,
@@ -2875,6 +2879,7 @@ impl App {
     fn scroll_page(&mut self, delta: f32) {
         let vh = self.page_geom.map(|geom| geom.vh).unwrap_or(600.0);
         self.ring = false;
+        self.edge_move = None;
         let Some(tab) = self.tabs.current_mut() else {
             return;
         };
@@ -2893,10 +2898,41 @@ impl App {
         let Some(scene) = tab.scene.clone() else {
             return;
         };
+        let last = scene.hits.len() as i32 - 1;
+        // The scene of a long page holds only the links near the view. At the
+        // edge of them, move the view to the edge so the next part is read.
+        if let Some((top, bottom)) = scene.win {
+            let first = scene
+                .hits
+                .iter()
+                .position(|hit| hit.rect.y + hit.rect.h > tab.view_y);
+            let (at_end, at_start) = if self.ring {
+                (tab.selected as i32 >= last, tab.selected == 0)
+            } else {
+                (first.is_none(), first == Some(0))
+            };
+            let max = (scene.height - vh).max(0.0);
+            let anchor = if self.ring && last >= 0 {
+                scene.hits[(tab.selected as i32).clamp(0, last) as usize]
+                    .rect
+                    .y
+            } else {
+                tab.view_y
+            };
+            if delta > 0 && at_end && bottom < scene.height - 1.0 {
+                tab.view_y = (bottom - vh).clamp(0.0, max);
+                self.edge_move = Some((1, anchor));
+                return;
+            }
+            if delta < 0 && at_start && top > 0.0 {
+                tab.view_y = (top + vh * 0.2).clamp(0.0, max);
+                self.edge_move = Some((-1, anchor));
+                return;
+            }
+        }
         if scene.hits.is_empty() {
             return;
         }
-        let last = scene.hits.len() as i32 - 1;
         let next = if self.ring {
             (tab.selected as i32 + delta).clamp(0, last)
         } else {
@@ -3055,11 +3091,13 @@ impl App {
             return;
         }
         let (width, height) = self.scene_viewport();
+        let view_y = self.tabs.current().map_or(0.0, |tab| tab.view_y);
         self.scene_busy = true;
         self.send(EngineCommand::Scene {
             tab: id.to_string(),
             width,
             height,
+            view_y,
         });
     }
 
@@ -3096,6 +3134,54 @@ impl App {
     }
 
     fn install_scene(&mut self, id: String, scene: Scene) {
+        self.install_scene_parts(id.clone(), scene);
+        self.finish_edge_move(&id);
+    }
+
+    /// Carry on a link move that waited for the next part of the page.
+    fn finish_edge_move(&mut self, id: &str) {
+        let Some((delta, anchor)) = self.edge_move else {
+            return;
+        };
+        let vh = self.page_geom.map_or(600.0, |geom| geom.vh);
+        let Some(tab) = self.tabs.current_mut().filter(|tab| tab.id == id) else {
+            return;
+        };
+        let Some(scene) = tab.scene.clone() else {
+            self.edge_move = None;
+            return;
+        };
+        let found = if delta > 0 {
+            scene.hits.iter().position(|hit| hit.rect.y > anchor + 0.5)
+        } else {
+            scene.hits.iter().rposition(|hit| hit.rect.y < anchor - 0.5)
+        };
+        let max = (scene.height - vh).max(0.0);
+        let Some(index) = found else {
+            let (top, bottom) = scene.win.unwrap_or((0.0, scene.height));
+            if delta > 0 && bottom < scene.height - 1.0 {
+                tab.view_y = (bottom - vh).clamp(0.0, max);
+            } else if delta < 0 && top > 0.0 {
+                tab.view_y = (top + vh * 0.2).clamp(0.0, max);
+            } else {
+                self.edge_move = None;
+            }
+            return;
+        };
+        tab.selected = index;
+        let hit = &scene.hits[index];
+        if hit.rect.y < tab.view_y || hit.rect.y + hit.rect.h > tab.view_y + vh {
+            tab.view_y = (hit.rect.y - vh / 3.0).clamp(0.0, max);
+        }
+        self.status = match &hit.href {
+            Some(href) => format!("{}  {href}", hit.label),
+            None => hit.label.clone(),
+        };
+        self.ring = true;
+        self.edge_move = None;
+    }
+
+    fn install_scene_parts(&mut self, id: String, scene: Scene) {
         self.scene_busy = false;
         self.scene_at = Instant::now();
         let plan = self.fonts.plan(&scene);
@@ -3121,11 +3207,23 @@ impl App {
         }
         self.scene_churn = self.scene_churn.saturating_add(1);
         // Keep the selected link selected when the page shifts under it.
-        let kept = tab
+        let old_hit = tab
             .scene
             .as_ref()
-            .and_then(|old| old.hits.get(tab.selected))
-            .and_then(|hit| scene.hits.iter().position(|next| next.id == hit.id));
+            .and_then(|old| old.hits.get(tab.selected));
+        let kept = old_hit
+            .and_then(|hit| scene.hits.iter().position(|next| next.id == hit.id))
+            .or_else(|| {
+                // The link left the part of the page that is read: take the
+                // one nearest to where it was.
+                let at = old_hit?.rect.y;
+                scene
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| (a.1.rect.y - at).abs().total_cmp(&(b.1.rect.y - at).abs()))
+                    .map(|(index, _)| index)
+            });
         tab.selected = kept.unwrap_or(tab.selected.min(scene.hits.len().saturating_sub(1)));
         tab.view_y = tab.view_y.min((scene.height - 1.0).max(0.0));
         let scene = Arc::new(scene);
@@ -3297,11 +3395,28 @@ impl App {
             .current()
             .and_then(|tab| tab.scene.as_ref())
             .is_some_and(|scene| (scene.width - want_width as f32).abs() > 24.0);
-        if stale_width {
+        if stale_width || self.view_left_window() {
             self.refresh_scene();
         }
         self.request_scene_images();
         self.spawn_raster();
+    }
+
+    /// Whether the view has come near the edge of the part of a long page that
+    /// the scene covers, so the next part must be read.
+    fn view_left_window(&self) -> bool {
+        let (Some(geom), Some(tab)) = (self.page_geom, self.tabs.current()) else {
+            return false;
+        };
+        let Some(scene) = tab.scene.as_ref() else {
+            return false;
+        };
+        let Some((top, bottom)) = scene.win else {
+            return false;
+        };
+        let near = geom.vh * 0.5;
+        (top > 0.0 && tab.view_y - near < top)
+            || (bottom < scene.height - 1.0 && tab.view_y + geom.vh + near > bottom)
     }
 
     fn spawn_raster(&mut self) {
@@ -3380,19 +3495,31 @@ impl App {
         self.raster_dirty = false;
         self.raster_full = false;
         self.raster_span = None;
+        #[cfg(debug_assertions)]
+        let is_patch = patch.is_some();
         tokio::task::spawn_blocking(move || {
+            #[cfg(debug_assertions)]
+            let started = Instant::now();
             let result = match patch {
                 Some((span, band)) => {
                     paint::patch_band(&band, &request.scene, request.images, span, request.fonts)
                 }
                 None => paint::paint_band(&request),
             };
+            #[cfg(debug_assertions)]
+            let painted = started.elapsed();
             let grid = match (&result, cells) {
                 (Ok(band), Some((cols, bg))) => {
                     Some(Arc::new(ui::dots::Grid::band(&band.image, cols, bg)))
                 }
                 _ => None,
             };
+            #[cfg(debug_assertions)]
+            crate::debug::log_line(&format!(
+                "raster paint {painted:?} grid {:?} patch {}",
+                started.elapsed() - painted,
+                is_patch
+            ));
             let _ = tx.send(RasterDone {
                 tab: id,
                 scene,

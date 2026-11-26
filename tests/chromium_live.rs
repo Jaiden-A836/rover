@@ -206,14 +206,42 @@ async fn scene_covers_many_lazy_images_shadows_iframes_and_dynamic_changes() {
         .await
         .expect("scene");
     let scene = Scene::parse(&text).expect("parse");
-    let images = scene
-        .items
-        .iter()
-        .filter(|item| matches!(item, Item::Image { .. }))
-        .count();
+    // A long page is read around the view, so walk down it and gather what
+    // each part reports.
+    assert!(scene.win.is_some(), "a long page is read in parts");
+    let mut sources: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut step = 0.0f32;
+    let mut current = scene.clone();
+    loop {
+        for (id, src) in current.image_sources() {
+            sources.insert(src, id);
+        }
+        step += 2500.0;
+        if step >= scene.height {
+            break;
+        }
+        let _ = launched
+            .adapter
+            .page_script(&target, &format!("window.scrollTo(0,{step});\"1\""), false)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        current = Scene::parse(
+            &launched
+                .adapter
+                .page_scene(&target, 900, 700)
+                .await
+                .expect("scene"),
+        )
+        .expect("parse");
+    }
+    let _ = launched
+        .adapter
+        .page_script(&target, "window.scrollTo(0,0);\"1\"", false)
+        .await;
     assert!(
-        images >= count,
-        "all {count} images reach the scene, got {images}"
+        sources.len() >= count,
+        "all {count} images reach the scene, got {}",
+        sources.len()
     );
     assert!(
         scene
@@ -232,7 +260,7 @@ async fn scene_covers_many_lazy_images_shadows_iframes_and_dynamic_changes() {
 
     // Lazy images far down load once the scene asked for eager loading.
     let mut loaded = 0;
-    for (id, src) in scene.image_sources() {
+    for (src, id) in sources.iter().map(|(src, id)| (src.clone(), id.clone())) {
         for _ in 0..8 {
             match launched.adapter.read_image(&target, &id, &src).await {
                 Ok(bytes) if rover::media::decode(&bytes).is_ok() => {
@@ -1206,6 +1234,7 @@ async fn leaving_a_page_answers_queued_pictures() {
                     tab: tab.clone(),
                     width: 900,
                     height: 700,
+                    view_y: 0.0,
                 });
             }
             EngineEvent::Scene { scene, .. } => {
@@ -1215,6 +1244,7 @@ async fn leaving_a_page_answers_queued_pictures() {
                 tab: tab.clone(),
                 width: 900,
                 height: 700,
+                view_y: 0.0,
             }),
             _ => {}
         }
@@ -1304,6 +1334,7 @@ async fn pictures_are_served_from_the_disk_cache() {
                 tab: tab.clone(),
                 width: 900,
                 height: 700,
+                view_y: 0.0,
             }),
             EngineEvent::Scene { scene, .. } => sources = scene.image_sources(),
             _ => {}

@@ -41,6 +41,26 @@ pub fn scene_script() -> &'static str {
     }
     var MAX_ITEMS = 14000, MAX_TEXT = 9000;
     var sx = window.scrollX || 0, sy = window.scrollY || 0;
+    // On a long page only the part near the view is read: two screens above
+    // and three below. Rover asks again when the view nears an edge.
+    var innerH = window.innerHeight || 800;
+    var fullH = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0);
+    var WIN = fullH > innerH * 7 ? [sy - innerH * 2, sy + innerH * 4] : null;
+    // What is on screen is always read in full, with everything that holds it,
+    // so a fixed banner or a dropdown inside a far-off block is not lost.
+    var KEEP = new Set();
+    if (WIN && document.elementsFromPoint) {
+      var kw = window.innerWidth || 1000;
+      for (var ky = 0; ky < 12; ky++) {
+        for (var kx = 0; kx < 16; kx++) {
+          var stack = [];
+          try { stack = document.elementsFromPoint((kx + 0.5) * kw / 16, (ky + 0.5) * innerH / 12); } catch (e) {}
+          for (var ki = 0; ki < stack.length; ki++) {
+            for (var ka = stack[ki]; ka && !KEEP.has(ka); ka = ka.parentElement) KEEP.add(ka);
+          }
+        }
+      }
+    }
     var OX = sx, OY = sy, curKey = [], curTier = 0, curFx = null;
     var items = [], hits = [], textCount = 0, seq = 0;
     var cv = document.createElement("canvas"); cv.width = 1; cv.height = 1;
@@ -479,6 +499,8 @@ pub fn scene_script() -> &'static str {
       if (cs.position === "fixed" && cs.zIndex === "auto") ez = Math.max(ez, 1);
       var hasBox = rect.w > 0 && rect.h > 0;
       var positioned = cs.position !== "static";
+      if (WIN && hasBox && !positioned && frameDepth === 0 && tag !== "BODY" && tag !== "HTML" && !KEEP.has(el) &&
+          (rect.y + rect.h < WIN[0] || rect.y > WIN[1])) return;
       var zi = cs.zIndex === "auto" ? null : (parseInt(cs.zIndex, 10) || 0);
       var flexItem = el.parentElement && /flex|grid/.test((el.ownerDocument.defaultView || window).getComputedStyle(el.parentElement).display);
       var creates = positioned || (flexItem && zi !== null) || eo < 1 || (cs.transform && cs.transform !== "none") ||
@@ -695,7 +717,7 @@ pub fn scene_script() -> &'static str {
     try { for (var si = 0; si < document.styleSheets.length && si < 80; si++) collectSheet(document.styleSheets[si], 0); } catch (e) {}
     var width = Math.max(1, window.innerWidth || root.clientWidth || 1);
     var height = Math.max(root.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0);
-    return JSON.stringify({ width: width, height: height, bg: bgEl, rev: window.__roverRev || 0, items: items, hits: hits, fonts: fontRules, sheets: sheetUrls });
+    return JSON.stringify({ width: width, height: height, bg: bgEl, rev: window.__roverRev || 0, win: WIN, items: items, hits: hits, fonts: fontRules, sheets: sheetUrls });
   } catch (e) {
     return JSON.stringify({ width: 0, height: 0, items: [], error: String(e) });
   }

@@ -283,14 +283,8 @@ pub struct App {
     /// Video and audio the page is playing.
     playback: Playback,
     /// When the page layout was last read, and how many reads in a row changed it.
-    scene_at: Instant,
-    scene_churn: u32,
-    /// Probes in a row that found the page unchanged.
-    probe_still: u32,
-    /// Earliest time of the next probe.
-    probe_next: Instant,
-    /// When the page was first seen changed and not yet read again.
-    dirty_since: Option<Instant>,
+    /// Timing of page-change probes and scene rereads.
+    refresh: crate::refresh::Refresh,
     /// Keys go to the focused page element instead of Rover.
     pub typing: bool,
     /// When typed input should next be redrawn from the page.
@@ -441,11 +435,7 @@ impl App {
             scene_busy: false,
             probe_busy: false,
             playback: Playback::default(),
-            scene_at: Instant::now(),
-            scene_churn: 0,
-            probe_still: 0,
-            probe_next: Instant::now(),
-            dirty_since: None,
+            refresh: crate::refresh::Refresh::new(Instant::now()),
             typing: false,
             typing_due: None,
             hover_cell: None,
@@ -699,8 +689,8 @@ impl App {
                 self.playback.gap()
             } else if self.rendered_active() && !loading {
                 // Wake for the next page-change check, not a fixed half second.
-                self.probe_next
-                    .saturating_duration_since(Instant::now())
+                self.refresh
+                    .until_next(Instant::now())
                     .clamp(Duration::from_millis(20), Duration::from_millis(500))
             } else if matches!(self.mode, Mode::Prompt(_)) || loading {
                 Duration::from_millis(500)
@@ -775,7 +765,7 @@ impl App {
                     self.refresh_hover();
                     if loading {
                         self.refresh_scene();
-                    } else if Instant::now() >= self.probe_next {
+                    } else if self.refresh.due(Instant::now()) {
                         self.probe_page();
                     }
                     if self.connected && (!loading || self.tick % 16 == 0) {
@@ -1042,11 +1032,11 @@ impl App {
             Action::ShiftTabs(delta) => self.cycle_tab(delta),
             Action::Move(delta) => self.move_selection(delta),
             Action::ScrollLines(delta) => {
-                self.probe_still = 0;
+                self.refresh.activity();
                 self.scroll_lines(delta);
             }
             Action::ScrollScreen(sign) => {
-                self.probe_still = 0;
+                self.refresh.activity();
                 self.scroll_screen(sign);
             }
             Action::Top => self.jump(true),
@@ -1378,6 +1368,8 @@ impl App {
             EngineEvent::Failed { message } => {
                 self.connecting = false;
                 self.scene_busy = false;
+                self.probe_busy = false;
+                self.refresh.failed(Instant::now());
                 self.fail(message);
             }
             EngineEvent::Disconnected => {
@@ -3267,30 +3259,7 @@ impl App {
             return;
         };
         let changed = scene.rev != rev;
-        // Check again soon after a change, and less often while the page is still.
-        self.probe_still = if changed {
-            0
-        } else {
-            self.probe_still.saturating_add(1)
-        };
-        let wait = [60, 60, 120, 250, 500][(self.probe_still as usize).min(4)];
-        self.probe_next = Instant::now() + Duration::from_millis(wait);
-        if !changed {
-            self.dirty_since = None;
-            return;
-        }
-        // Read a short moment after the last change. A page that never goes
-        // quiet is still read after a bounded wait, so it cannot starve.
-        let since = *self.dirty_since.get_or_insert_with(Instant::now);
-        let settled = quiet >= 120 || since.elapsed() >= Duration::from_millis(500);
-        // Pages that keep changing are read a little less often.
-        let churn = if self.scene_at.elapsed() > Duration::from_secs(5) {
-            0
-        } else {
-            u64::from(self.scene_churn.min(3))
-        };
-        let gap = Duration::from_millis(150 * (1 + churn));
-        if settled && self.scene_at.elapsed() >= gap {
+        if self.refresh.probed(Instant::now(), changed, quiet) {
             self.refresh_scene();
         }
     }
@@ -3345,9 +3314,6 @@ impl App {
 
     fn install_scene_parts(&mut self, id: String, scene: Scene) {
         self.scene_busy = false;
-        self.scene_at = Instant::now();
-        self.dirty_since = None;
-        self.probe_still = 0;
         let plan = self.fonts.plan(&scene);
         if !plan.sheets.is_empty() || !plan.fonts.is_empty() {
             self.send(EngineCommand::FetchFonts {
@@ -3363,13 +3329,13 @@ impl App {
         let hits_same = tab.scene.as_ref().is_some_and(|old| old.hits == scene.hits);
         if matches!(change, Some(Some(None))) && hits_same {
             // Only the counter moved. Keep the painted band.
-            self.scene_churn = 0;
+            self.refresh.installed(Instant::now(), false);
             if let Some(old) = tab.scene.as_mut() {
                 Arc::make_mut(old).rev = scene.rev;
             }
             return;
         }
-        self.scene_churn = self.scene_churn.saturating_add(1);
+        self.refresh.installed(Instant::now(), true);
         // Keep the selected link selected when the page shifts under it.
         let old_hit = tab
             .scene
@@ -4137,6 +4103,126 @@ mod tests {
             assert!(!text.contains('█'), "{width}x{height}");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    fn scrolling_app(cols: u16, rows: u16) -> (App, Terminal<TestBackend>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("rover-scroll-{}", uuid::Uuid::new_v4()));
+        let mut app = App::open(root.clone(), None, false).expect("app");
+        app.graphics = crate::ui::graphics::Graphics::halfblocks();
+        app.install_tab("t1".into(), "https://example.test/".into(), "Test".into());
+        let scene = Scene::parse(
+            r#"{"width":800,"height":100000,"bg":[255,255,255,255],"items":[
+              {"t":"box","x":0,"y":0,"w":800,"h":600,"bg":[200,0,0,255]}],"hits":[]}"#,
+        )
+        .expect("scene");
+        app.install_scene("t1".into(), scene);
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).expect("terminal");
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("draw");
+        (app, terminal, root)
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers) {
+        app.on_terminal(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(code, mods),
+        ));
+    }
+
+    fn view_y(app: &App) -> f32 {
+        app.tabs.current().expect("tab").view_y
+    }
+
+    fn viewport(app: &App) -> f32 {
+        app.page_geom.expect("geometry").vh
+    }
+
+    #[test]
+    fn page_keys_move_most_of_a_viewport() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _terminal, root) = scrolling_app(100, 30);
+        let step = viewport(&app) * 0.875;
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert!((view_y(&app) - step).abs() < 0.5);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!((view_y(&app) - 2.0 * step).abs() < 0.5);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::SHIFT);
+        assert!((view_y(&app) - step).abs() < 0.5);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert!(view_y(&app).abs() < 0.5);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn page_keys_stop_at_both_ends() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _terminal, root) = scrolling_app(100, 30);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(view_y(&app), 0.0);
+        for _ in 0..400 {
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        }
+        let max = 100000.0 - viewport(&app);
+        assert!((view_y(&app) - max).abs() < 0.5);
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert!((view_y(&app) - max).abs() < 0.5);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn page_step_follows_the_viewport_after_a_resize() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, mut terminal, root) = scrolling_app(100, 30);
+        let small = viewport(&app);
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        let first = view_y(&app);
+        terminal.backend_mut().resize(100, 60);
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("draw");
+        let large = viewport(&app);
+        assert!(large > small * 1.5);
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert!((view_y(&app) - first - large * 0.875).abs() < 0.5);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn line_scrolling_moves_one_row() {
+        let (mut app, _terminal, root) = scrolling_app(100, 30);
+        let row = app.css_per_row();
+        app.scroll_lines(1);
+        assert!((view_y(&app) - row).abs() < 0.01);
+        app.scroll_lines(-1);
+        assert!(view_y(&app).abs() < 0.01);
+        app.scroll_lines(-1);
+        assert_eq!(view_y(&app), 0.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scrolling_makes_the_page_checked_soon_again() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _terminal, root) = scrolling_app(100, 30);
+        for _ in 0..6 {
+            app.refresh.probed(Instant::now(), false, 0);
+        }
+        assert_eq!(app.refresh.probe_gap(), Duration::from_millis(500));
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.refresh.probe_gap(), Duration::from_millis(60));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_probe_does_not_stop_later_probes() {
+        let (mut app, _terminal, root) = scrolling_app(100, 30);
+        app.probe_busy = true;
+        app.on_engine(EngineEvent::Failed {
+            message: "gone".into(),
+        });
+        assert!(!app.probe_busy);
+        assert!(!app.scene_busy);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

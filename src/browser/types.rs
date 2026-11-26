@@ -99,6 +99,8 @@ pub struct LaunchRequest {
     pub block_third_party_cookies: bool,
     /// Start the browser with its sound off.
     pub mute_audio: bool,
+    /// Allow the browser to fetch its Widevine component for protected video.
+    pub protected_video: bool,
 }
 
 /// Result of a successful launch. The control URL is not retained here.

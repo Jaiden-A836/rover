@@ -41,6 +41,7 @@ async fn rover_paints_a_page_from_browser_layout() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let html = r#"<!DOCTYPE html><html><body style="margin:0;font-family:sans-serif">
       <div style="background:#e63946;height:80px;color:#fff;padding:20px;font-size:32px">Rover Banner</div>
@@ -187,6 +188,7 @@ async fn scene_covers_many_lazy_images_shadows_iframes_and_dynamic_changes() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let url = format!("http://127.0.0.1:{port}/");
@@ -302,6 +304,7 @@ async fn scene_orders_stacking_contexts_and_reports_masks_and_shadows() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let url = format!("data:text/html,{}", urlencoding::encode(html));
@@ -410,6 +413,7 @@ async fn cross_origin_frames_are_embedded_in_the_scene() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let tab = launched
@@ -512,6 +516,7 @@ async fn render_sites() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     for (n, site) in sites.split_whitespace().enumerate() {
@@ -677,6 +682,7 @@ async fn scene_reports_gradients_paint_layers_and_hidden_content() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let url = format!("data:text/html,{}", urlencoding::encode(html));
@@ -844,6 +850,7 @@ async fn web_font_rules_come_from_readable_and_foreign_sheets() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let tab = launched
@@ -922,6 +929,7 @@ async fn inline_svg_icons_keep_symbols_and_inherited_paint() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let url = format!("data:text/html,{}", urlencoding::encode(html));
@@ -985,6 +993,7 @@ async fn layouts_use_the_whole_requested_viewport() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let url = format!("data:text/html,{}", urlencoding::encode(html));
@@ -1048,6 +1057,7 @@ async fn image_read_timing() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let tab = launched.adapter.create_tab(Some(&url)).await.expect("tab");
@@ -1129,6 +1139,7 @@ async fn open_timing() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut launched = launch(&browser, request).await.expect("launch");
     let blank = launched.adapter.create_tab(None).await.expect("tab");
@@ -1173,6 +1184,7 @@ async fn leaving_a_page_answers_queued_pictures() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut engine = EngineHandle::spawn();
     engine.send(EngineCommand::Launch { browser, request });
@@ -1266,6 +1278,7 @@ async fn pictures_are_served_from_the_disk_cache() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let mut engine = EngineHandle::spawn();
     engine.send(EngineCommand::SetResourceCache {
@@ -1357,6 +1370,7 @@ async fn typing_reaches_a_page_field_as_real_key_events() {
         private_session: true,
         block_third_party_cookies: false,
         mute_audio: true,
+        protected_video: false,
     };
     let html = r#"<!DOCTYPE html><html><body style="margin:0">
       <input id="f" style="position:absolute;left:10px;top:10px;width:300px;height:30px">

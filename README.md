@@ -94,11 +94,12 @@ Rover finds these when they are installed in the usual place, and `--list-browse
 | --- | --- | --- |
 | Chrome, Brave, Edge, Vivaldi | DevTools protocol | macOS: opened a page, painted it, typed into fields |
 | Firefox | WebDriver BiDi | macOS: opened a page, painted it, typed into fields |
-| Opera, Chrome Beta, Edge Beta, Firefox Developer Edition, Firefox Nightly | same as the family | Looked up, not run |
+| Opera, Chrome Beta | same as the family | Video and audio keys checked on macOS |
+| Edge Beta, Firefox Developer Edition, Firefox Nightly | same as the family | Looked up, not run |
 | Safari | `safaridriver` (WebDriver) | Not run: unit tests only. A live session needs the one-time setup below |
 | DuckDuckGo browser | none | Not supported: it has no remote control interface |
 
-Windows and Linux are not checked. Vivaldi can take 15 to 20 seconds to start the first time.
+Linux was checked in a Debian 12 container (Chromium 156 and Firefox ESR 153) for the build, the lib tests and video playback. Windows was only compile-checked, and neither was run on real hardware or in a real terminal. Vivaldi can take 15 to 20 seconds to start the first time.
 
 ### Safari
 
@@ -205,7 +206,7 @@ In the sidebar, `[` and `]` move, `enter` opens, `x` removes a record, `e` edits
 
 ### Typing in a page
 
-Click a text field, text area or editable area, or select it with `j`/`k` and press `enter`. The status line says "Keys go to the page". Keys then go to the page as real key presses: letters, `backspace`, `delete`, arrows, `home`/`end`, `tab`/`shift+tab` to move between fields, `enter` to submit, and `ctrl+a`/`ctrl+z` style shortcuts. Pasting in the terminal inserts the text. `esc` stops typing and removes the focus. `ctrl+l`, `ctrl+t`, `ctrl+w`, `ctrl+tab` and `f5` still work as browser shortcuts. Drop-down lists still open a one-line prompt. Password text goes straight to the browser and is never stored or logged. Checked live on Chrome, Brave, Edge, Vivaldi, Firefox and Safari on macOS; Windows and Linux are untested.
+Click a text field, text area or editable area, or select it with `j`/`k` and press `enter`. The status line says "Keys go to the page". Keys then go to the page as real key presses: letters, `backspace`, `delete`, arrows, `home`/`end`, `tab`/`shift+tab` to move between fields, `enter` to submit, and `ctrl+a`/`ctrl+z` style shortcuts. Pasting in the terminal inserts the text. `esc` stops typing and removes the focus. `ctrl+l`, `ctrl+t`, `ctrl+w`, `ctrl+tab` and `f5` still work as browser shortcuts. Drop-down lists still open a one-line prompt. Password text goes straight to the browser and is never stored or logged. Checked live on Chrome, Brave, Edge, Vivaldi, Firefox and Safari on macOS; On Debian 12 (arm64, in a container, driven through a pseudo-terminal) Chromium and Firefox ESR passed play, pause, seek, mute and volume. A virtual audio sink recorded the sound, which stopped on mute and with the Mute page sound setting. Windows is only compile-checked.
 
 ### Video and audio
 
@@ -216,7 +217,7 @@ The browser plays the media, sound included, on the computer's speakers. Rover c
 - Safari does not treat a script as your action, so Rover sends a harmless Shift key press first. Only a click or key from you starts sound.
 - Pictures are read from the page's canvas. When a site's rules block that (a video from another site), Chromium and Firefox are asked for a screenshot of the video's area instead. Safari cannot, so those videos keep sound and controls but show no picture.
 - Settings has Mute page sound, which starts the browser silent (Chromium `--mute-audio`, Firefox `media.volume_scale`). Safari has no equivalent; use `m`.
-- What plays depends on the browser's codecs. An H.264 and AAC MP4 played in Chrome, Edge, Brave, Vivaldi, Firefox and Safari on macOS. Chromium builds and Firefox on Linux may lack H.264 or AAC without system codecs. Protected (DRM) video does not play in a headless browser.
+- What plays depends on the browser's codecs. An H.264 and AAC MP4 played in Chrome, Chrome Beta, Edge, Brave, Vivaldi, Opera, Firefox and Safari on macOS. A click on a video plays or pauses it (checked on Chrome and Firefox). Chromium builds and Firefox on Linux may lack H.264 or AAC without system codecs. Protected (DRM) video: a Widevine test stream played with sound and a picture on Chrome and Firefox on macOS. Chromium gets Widevine from its component updater, so Rover allows that unless "Protected video (DRM)" is off in Settings; the first launch of a new profile needs about 30 seconds and a network connection. The picture comes from a browser screenshot, so it is slower than other video. The status line adds "protected". Safari FairPlay and streaming sites that require hardware DRM (HD on Netflix and similar) were not tried.
 - Videos inside another site's iframe, such as most embedded players, cannot be controlled from Rover; the iframe is drawn as a still frame.
 - One frame costs the browser a small JPEG and Rover one repaint of the video's rows. Kitty, iTerm2 and WezTerm manage 12 to 18 frames a second in a 150-column window. Sixel redraws the whole visible band each frame and flickers more.
 - Checked live on macOS with Chrome, Edge, Brave, Vivaldi, Firefox and Safari (play, pause, seek, mute and volume; the cross-origin video only on Chrome), and in Terminal.app (half blocks), Kitty, WezTerm (iTerm2 graphics and Sixel) and iTerm2. Windows and Linux are untested.
@@ -297,7 +298,7 @@ Set `ROVER_DEBUG=1` to start with the stats shown. Set `ROVER_DEBUG_LOG=<file>` 
 - Web fonts: Rover reads each page's `@font-face` rules, fetches the files its text uses through the headless browser (WOFF2, WOFF, TrueType and OpenType), and paints with them. Style sheets the page cannot read from script are fetched and parsed by Rover. Only the Latin subset of a family is used, so other scripts fall back to system fonts, as do fonts Rover cannot draw (older EOT files, and variable-component `VARC` fonts). Text is also fitted to the width the browser measured for each line, so a missing font changes letter shapes but not where lines and links sit.
 - Cross-origin iframes are read from the browser's own frame target (Chromium family only). Their content is drawn, but links, fields and buttons inside them cannot be clicked from Rover. Web fonts also need the Chromium family.
 - Paint order follows CSS in layers within each stacking context: block backgrounds, floats, then inline content, with inline-blocks and flex items painted as units, and positioned elements and z-index above them. A gradient mask or blend mode on an element applies to each item inside it separately, not to the element as one flattened group.
-- Not supported: `backdrop-filter` (the translucent background still draws, but what is behind it is not blurred), conic gradients, filters on text, protected (DRM) video, and masks that use `mask-size`, `mask-position` or `mask-composite`.
+- Not supported: `backdrop-filter` (the translucent background still draws, but what is behind it is not blurred), conic gradients, filters on text, and masks that use `mask-size`, `mask-position` or `mask-composite`.
 - Images load for the part of the page near the view. The least recently used ones are dropped over a 192 MB budget, so scrolling far away and back fetches them again, from the resource cache when the address was saved.
 - Page changes made by JavaScript are noticed through a change counter that Rover reads about twice a second. Rover re-reads the layout once the page has been quiet for 300 ms, at most once a second (less often while the page keeps changing). When only part of the page differs, or an image arrives, Rover repaints just those rows of the painted band and keeps the rest. The selected link stays selected when the layout shifts.
 - The drawn view uses Kitty, iTerm2, or Sixel graphics when the terminal answers for them, and half blocks otherwise. `f2` switches to the text view.

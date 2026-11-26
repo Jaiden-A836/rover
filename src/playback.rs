@@ -103,6 +103,9 @@ pub struct MediaReport {
     /// The page does not let script read the picture.
     #[serde(default)]
     pub tainted: bool,
+    /// Protected (DRM) media: the browser plays it but gives no picture.
+    #[serde(default)]
+    pub protected: bool,
     /// Elements on the page.
     #[serde(default)]
     pub count: u32,
@@ -157,7 +160,12 @@ impl MediaReport {
         } else {
             format!("volume {}%", (self.volume * 100.0).round() as i32)
         };
-        format!("{kind} {state} {clock}, {sound}")
+        let shield = if self.protected && self.video {
+            ", protected"
+        } else {
+            ""
+        };
+        format!("{kind} {state} {clock}, {sound}{shield}")
     }
 }
 
@@ -269,12 +277,13 @@ const SCRIPT: &str = r###"(function() {
       paused: el.paused, ended: el.ended, muted: el.muted, volume: el.volume,
       t: el.currentTime || 0, d: isFinite(el.duration) ? el.duration : 0, live: el.duration === Infinity,
       w: el.videoWidth || 0, h: el.videoHeight || 0, waiting: el.readyState < 3 && !el.paused,
-      failed: el.error ? (el.error.code || 1) : 0, forced_mute: !!el.__roverForced, count: window.__roverCount || 1
+      failed: el.error ? (el.error.code || 1) : 0, forced_mute: !!el.__roverForced, protected: !!el.mediaKeys, count: window.__roverCount || 1
     };
     if (fw > 0 && out.video && el.readyState >= 2 && el.videoWidth > 0) {
       var stamp = el.currentTime + ":" + el.videoWidth;
       if (act !== "poll" || el.__roverStamp !== stamp) {
         try {
+          if (out.protected) throw new Error("protected");
           var k = Math.min(1, fw / el.videoWidth), c = document.createElement("canvas");
           c.width = Math.max(1, Math.round(el.videoWidth * k)); c.height = Math.max(1, Math.round(el.videoHeight * k));
           c.getContext("2d").drawImage(el, 0, 0, c.width, c.height);
@@ -333,6 +342,13 @@ mod tests {
         };
         assert!(!muted.playing());
         assert!(muted.status().contains("click the page first"));
+        let shielded = MediaReport {
+            ok: true,
+            video: true,
+            protected: true,
+            ..MediaReport::default()
+        };
+        assert!(shielded.status().ends_with("protected"));
         let none = MediaReport::parse(r#"{"ok":false,"error":"none"}"#).unwrap();
         assert_eq!(none.status(), "No video or audio on this page.");
     }

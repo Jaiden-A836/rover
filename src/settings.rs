@@ -86,6 +86,9 @@ pub struct BrowserSettings {
     /// Start the browser with its sound off.
     #[serde(default)]
     pub mute_audio: bool,
+    /// Let Chromium fetch its Widevine component so protected video plays.
+    #[serde(default = "enabled")]
+    pub protected_video: bool,
     /// Directory where the browser saves downloads.
     pub download_dir: Option<String>,
 }
@@ -167,6 +170,7 @@ impl Default for Settings {
             browser: BrowserSettings {
                 headless: true,
                 mute_audio: false,
+                protected_video: true,
                 download_dir: None,
             },
             privacy: PrivacySettings {
@@ -228,6 +232,7 @@ pub enum SettingKey {
     Sidebar,
     Headless,
     MuteAudio,
+    ProtectedVideo,
     DownloadDir,
     ClearHistory,
     ClearCache,
@@ -255,6 +260,7 @@ impl SettingKey {
             Self::Wallpaper,
             Self::Headless,
             Self::MuteAudio,
+            Self::ProtectedVideo,
             Self::DownloadDir,
             Self::History,
             Self::HistoryDays,
@@ -292,6 +298,7 @@ impl SettingKey {
             Self::Sidebar => "Sidebar",
             Self::Headless => "Headless browser",
             Self::MuteAudio => "Mute page sound",
+            Self::ProtectedVideo => "Protected video (DRM)",
             Self::DownloadDir => "Download directory",
             Self::ClearHistory => "Clear history",
             Self::ClearCache => "Clear cache",
@@ -319,6 +326,7 @@ impl SettingKey {
                 | Self::Sidebar
                 | Self::Headless
                 | Self::MuteAudio
+                | Self::ProtectedVideo
         )
     }
 }

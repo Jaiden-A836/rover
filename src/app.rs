@@ -560,6 +560,7 @@ impl App {
             SettingKey::Sidebar => format!("{:?}", self.settings.interface.sidebar).to_lowercase(),
             SettingKey::Headless => on_off(self.settings.browser.headless),
             SettingKey::MuteAudio => on_off(self.settings.browser.mute_audio),
+            SettingKey::ProtectedVideo => on_off(self.settings.browser.protected_video),
             SettingKey::DownloadDir => self
                 .settings
                 .browser
@@ -1526,6 +1527,7 @@ impl App {
             private_session: self.settings.privacy.private_session,
             block_third_party_cookies: self.settings.privacy.block_third_party_cookies,
             mute_audio: self.settings.browser.mute_audio,
+            protected_video: self.settings.browser.protected_video,
         };
         self.connecting = true;
         self.connected = false;
@@ -1969,6 +1971,7 @@ impl App {
             }
             SettingKey::Headless => self.settings.browser.headless ^= true,
             SettingKey::MuteAudio => self.settings.browser.mute_audio ^= true,
+            SettingKey::ProtectedVideo => self.settings.browser.protected_video ^= true,
             SettingKey::SearchName => self.cycle_search(forward),
             _ => {}
         }

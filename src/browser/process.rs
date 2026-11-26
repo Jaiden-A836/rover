@@ -152,7 +152,6 @@ pub fn chromium_args(
         "--disable-sync".into(),
         "--disable-extensions".into(),
         "--disable-background-networking".into(),
-        "--disable-component-update".into(),
         "--disable-default-apps".into(),
         "--no-pings".into(),
     ];

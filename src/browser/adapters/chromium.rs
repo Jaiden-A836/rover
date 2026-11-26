@@ -162,6 +162,9 @@ impl BrowserAdapter for ChromiumAdapter {
         if request.mute_audio {
             args.push("--mute-audio".into());
         }
+        if !request.protected_video {
+            args.push("--disable-component-update".into());
+        }
         if !rejected.is_empty() {
             tracing::warn!(
                 count = rejected.len(),
@@ -754,6 +757,7 @@ mod tests {
                 private_session: true,
                 block_third_party_cookies: false,
                 mute_audio: false,
+                protected_video: false,
             })
             .await;
         if let Err(err) = launched {

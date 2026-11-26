@@ -1487,7 +1487,10 @@ fn setting_section(key: SettingKey) -> &'static str {
         | SettingKey::ShowWelcome
         | SettingKey::WallpaperEnabled
         | SettingKey::Wallpaper => "Home",
-        SettingKey::Headless | SettingKey::MuteAudio | SettingKey::DownloadDir => "Browser",
+        SettingKey::Headless
+        | SettingKey::MuteAudio
+        | SettingKey::ProtectedVideo
+        | SettingKey::DownloadDir => "Browser",
         SettingKey::History
         | SettingKey::HistoryDays
         | SettingKey::ClearCookies

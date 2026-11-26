@@ -177,7 +177,7 @@ struct Playback {
 impl Playback {
     /// Time between pictures: about ten a second.
     fn gap(&self) -> Duration {
-        Duration::from_millis(90)
+        Duration::from_millis(25)
     }
 
     /// The page says media is playing, so start asking for pictures.
@@ -292,6 +292,8 @@ pub struct App {
     hover_sent: Option<Instant>,
     /// When to read the page again so hover styles show.
     hover_refresh: Option<Instant>,
+    /// The quick read after the last hover is done; a late one is next.
+    hover_settled: bool,
     /// Stats box and counters, present only in debug builds.
     #[cfg(debug_assertions)]
     pub debug: crate::debug::Debug,
@@ -434,6 +436,7 @@ impl App {
             hover_pending: None,
             hover_sent: None,
             hover_refresh: None,
+            hover_settled: false,
             #[cfg(debug_assertions)]
             debug: crate::debug::Debug::new(),
             page_editable: true,
@@ -855,13 +858,14 @@ impl App {
         };
         if self
             .hover_sent
-            .is_some_and(|sent| sent.elapsed() < Duration::from_millis(60))
+            .is_some_and(|sent| sent.elapsed() < Duration::from_millis(30))
         {
             return;
         }
         self.hover_pending = None;
         self.hover_sent = Some(Instant::now());
         self.hover_refresh = Some(Instant::now());
+        self.hover_settled = false;
         self.send_input(InputEvent::Hover { x, y });
     }
 
@@ -871,10 +875,16 @@ impl App {
         let Some(at) = self.hover_refresh else {
             return;
         };
-        if at.elapsed() < Duration::from_millis(150) || self.scene_busy {
+        if at.elapsed() < Duration::from_millis(40) || self.scene_busy {
             return;
         }
-        self.hover_refresh = None;
+        // Read once quickly, then again for styles that fade in.
+        self.hover_refresh = if self.hover_settled {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(160))
+        };
+        self.hover_settled = !self.hover_settled;
         self.refresh_typed();
     }
 
